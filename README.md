@@ -77,28 +77,28 @@ To run the application:
 
 ## Recommended iPhone Settings & Troubleshooting
 
-To avoid mid-transfer iOS transcoding crashes and MTP stream errors (`0x8007065D`) over USB, configure your device:
+To avoid mid-transfer iOS transcoding failures (`"Incomplete transfer"` byte mismatches) and MTP stream errors (`0x8007065D`) over USB, configure your device:
 
 1. Open **Settings** on your iPhone.
 2. Navigate to **Photos**.
 3. Scroll to the bottom under **Transfer to Mac or PC** and select **Keep Originals**.
 4. If you use **iCloud Photos**, select **Download and Keep Originals** instead of **Optimize iPhone Storage** so full-resolution files are stored locally on the device (cloud-only placeholders cannot be streamed over USB MTP and can trigger `0x8007065D` errors).
 
-Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC/JPEG or ProRes/H.264 transcoding, which is a primary cause of MTP stream timeouts and device resets. For large libraries, prefer a direct motherboard USB port rather than an unpowered hub.
+Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG or ProRes/H.264 transcoding, which can cause reported `WPD_OBJECT_SIZE` values to differ from the transcoded stream length (`"Incomplete transfer: received X of Y bytes"`) as well as MTP stream timeouts. For large libraries, prefer a direct motherboard USB port rather than an unpowered hub.
 
 ---
 
 ## Core Features
 
 - **Direct WPD & MTP Streaming:** Directly interfaces with the Windows Portable Devices COM subsystem (`IPortableDeviceManager`, `IPortableDevice`, `IPortableDeviceContent`, `IStream`) and compatible with `ifuse` / `libimobiledevice` architectures, eliminating Explorer shell crashes.
-- **Session Lifecycle Management:** Scoped `WpdDeviceGuard` RAII design guarantees that `device.Close()` is always called upon scan completion or cancellation, preventing locked MTP sessions between operations.
-- **Multi-Stage Real-Time Scan Progress:** Transparent progress visualization displaying exact stages (`connecting`, `enumerating`, `indexing`, `classifying`), live file counters, and percentage completion.
+- **Session Lifecycle & Concurrency Safety:** Scoped `WpdDeviceGuard`, `ComGuard` (`S_OK`-scoped `CoUninitialize`), `ScanTaskGuard`, and `SyncTaskGuard` RAII designs paired with `op_lock` ensure `device.Close()` and atomic state flags are always cleaned up, preventing concurrent scan/sync races or locked MTP sessions.
+- **Multi-Stage Real-Time Scan Progress:** Transparent progress visualization displaying exact stages (`connecting`, `enumerating`, `indexing`, `classifying`), live file counters, and bounded percentage completion.
 - **Scan & Sync Cancellation:** Instant, safe cancellation for active scans and ongoing batch transfers (including during retry path lookups) with automatic purging of temporary `.part` artifacts without blacklisting cancelled items, plus automatic stop protection if the destination disk runs out of space.
-- **Virtualized High-Volume Table & Throttled IPC Progress:** Windowed row rendering, shallow reactivity, `O(1)` live metric updates, and throttled transfer progress events keep the dashboard responsive and counters synchronized even with 100,000+ media files.
+- **Virtualized High-Volume Table & Throttled IPC Progress:** Windowed row rendering, shallow reactivity, `O(1)` live metric updates, per-file reset progress bars, and throttled transfer progress events keep the dashboard responsive and counters synchronized even with 100,000+ media files.
 - **Custom Context Menu & Granular Actions:** Right-click any table row to immediately sync that specific file or toggle its inclusion in the persistent skip list.
-- **Interactive Metric Filters:** Summary cards (Total on iPhone, Total in Backup with live completion updates, NEW Files, Size Mismatch, Already Backed Up, Blacklisted) act as live filters for the table, with a dedicated "Failed" filter for unreadable items.
-- **Resilient Sync Error Recovery:** Files encountering MTP read or stream faults (such as `0x8007001E` or `0x8007065D`) are checked via `GetSupportedResources` and tagged with `ERROR` status with diagnostic details without stalling the queue or freezing the UI.
-- **Recursive DCIM Scanning:** Recursively traverses the iPhone storage root using targeted WPD property keys, automatically discovering all media subdirectories (`DCIM/*APPLE`) and reporting enumeration interruptions explicitly instead of returning a truncated scan.
+- **Interactive Metric Filters:** Summary cards (Total on iPhone, Total in Backup, NEW Files, Size Mismatch, Already Backed Up, Blacklisted) act as live filters for the table, with a dedicated "Failed" filter for unreadable items that automatically returns to pending when resolved.
+- **Resilient Sync Error Recovery:** Files encountering MTP read or stream faults (such as `0x8007001E`, `0x8007065D`, or `"Incomplete transfer"`) are inspected via `GetSupportedResources`, tagged with `ERROR` status and actionable troubleshooting hints, and skip redundant session reopens once repeated `"Incomplete transfer"` size mismatches are confirmed deterministic.
+- **Recursive DCIM Scanning:** Recursively traverses the iPhone storage root using targeted WPD property keys, automatically discovering all media subdirectories (`DCIM/*APPLE`, `YYYYMM_*`) and surfacing storage enumeration failures explicitly instead of reporting an empty scan.
 - **Byte-Exact Diffing & Classification:** Scans destination folders via indexed hash maps, classifying assets into:
   - `NEW`: Asset does not exist in target backup directory.
   - `MISMATCH`: Asset exists with a different file size.
@@ -106,15 +106,15 @@ Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC/JPEG or 
   - `SKIPPED`: Asset is listed in the persistent skip list.
   - `ERROR`: Asset encountered a device read or transfer fault.
 - **Non-Destructive Conflict Resolution:** Size-mismatched files are saved with a `_new` suffix (e.g., `IMG_1234_new.HEIC`). If an identical-sized `_new` file already exists, it is marked as backed up and skipped automatically.
-- **Resilient Chunked Streaming:** Media streams in 64 KB - 256 KB buffers directly into temporary `.part` files, validating exact byte counts and atomically renaming to final destination only after complete transfer.
-- **Crash Recovery & Lockfile Tracking:** Employs a `current_copying.tmp` lockfile. If an MTP disconnection or system shutdown occurs mid-copy, incomplete `.part` fragments are automatically cleaned up on next startup without blacklisting the interrupted asset.
-- **Dynamic Path Resolution & Session Resilience:** Opens read-only WPD sessions (`GENERIC_READ`), resolves WPD object IDs across top-level storage containers via hierarchical path lookup, and closes and reopens sessions with bounded backoff if MTP faults occur (`0x8007001F`, `0x80070015`, `0x8007065D`).
+- **Resilient Chunked Streaming & Path Validation:** Validates relative destination paths against traversal (`is_safe_relative_path`), streams media in 64 KB - 256 KB buffers directly into temporary `.part` files, verifies exact byte counts, and atomically renames to the final destination.
+- **Crash Recovery & Lockfile Tracking:** Employs a `current_copying.tmp` lockfile. If an MTP disconnection or system shutdown occurs mid-copy, incomplete `.part` fragments are automatically cleaned up on the next scan and surfaced in the UI notice without blacklisting the interrupted asset.
+- **Dynamic Path Resolution & Session Resilience:** Opens read-only WPD sessions (`GENERIC_READ`), resolves stale WPD object IDs across top-level and nested storage containers via hierarchical path lookup (`find_object_id_by_path`), and closes and reopens sessions with bounded backoff if transient MTP faults occur (`0x8007001F`, `0x80070015`, `0x8007065D`).
 - **Locale-Agnostic Storage Traversal:** Detects device media containers regardless of Windows display language (German, Spanish, French, etc.) without relying on hardcoded English folder labels.
-- **Case-Insensitive Windows Path Diffing:** Ensures assets with differing file extension or folder casing (such as `.heic` vs `.HEIC` or `100apple` vs `100APPLE`) correctly match existing backups rather than creating duplicate downloads.
-- **Instant Skip Shortcut (<kbd>S</kbd>):** Press <kbd>S</kbd> or click **Skip Current** to immediately drop an in-flight file, delete its partial fragment, add it to `skip_list.json`, and proceed with remaining queue.
-- **Skip List Management:** Full UI interface to inspect blacklisted files, remove specific entries, or clear the entire skip list.
+- **Case-Insensitive Path & Skip List Handling:** Ensures both backup diffing and `skip_list.json` lookups/removals operate case-insensitively across differing extension or folder casing (such as `.heic` vs `.HEIC` or `100apple` vs `100APPLE`), serialized safely via `SKIP_LIST_LOCK`.
+- **Instant Skip Shortcut (<kbd>S</kbd>):** Press <kbd>S</kbd> (without modifier keys, outside text inputs) or click **Skip Current** to immediately drop an in-flight file, delete its partial fragment, add it to `skip_list.json`, and proceed with the remaining queue.
+- **Skip List Management:** Searchable UI table to inspect blacklisted files, remove specific entries, or clear the entire skip list.
 - **Unicode Path Sanitization:** Strips invisible Unicode direction control markers (`\u{200E}`, `\u{200F}`, `\u{202A}`..=`\u{202E}`) from iOS metadata to ensure valid NTFS paths.
-- **Real-Time Transfer Metrics:** Displays current file progress, overall batch percentage, streaming throughput (MB/s), and real-time status banners.
+- **Real-Time Transfer Metrics:** Displays current file progress, overall batch percentage, streaming throughput (MB/s), and live per-batch status banners.
 - **Offline & Private:** Operates strictly over local USB with zero telemetry or network calls.
 
 ---
@@ -229,7 +229,7 @@ Compiled binaries and NSIS installer (`.exe`) are output to:
 | :----------------------- | :------------------------------------- | :------------------------------------------------------------------------------- |
 | **Row Context Menu**     | Right-click table row                  | Open actions menu ("Sync this file", "Skip file")                                |
 | **Close Context Menu**   | <kbd>Esc</kbd> / Click outside         | Dismiss the active context menu                                                  |
-| **Skip Current File**    | <kbd>S</kbd> / **Skip Current** button | Abort in-flight file, delete `.part` fragment, and add to skip list              |
+| **Skip Current File**    | <kbd>S</kbd> / **Skip Current** button | Abort in-flight file, delete `.part` fragment, and add to skip list (ignores modifier combos and inputs) |
 | **Stop Synchronization** | **Stop Sync** button                   | Terminate batch transfer immediately and safely purge partial files              |
 | **Cancel Scan**          | **Cancel Scan** button                 | Abort ongoing device scan and indexing without freezing                          |
 | **Category Filters**     | Click metric cards / tabs              | Filter table by status (`All Pending`, `New`, `Mismatch`, `Failed`, `Skip List`) |

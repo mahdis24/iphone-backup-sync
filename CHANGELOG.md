@@ -5,6 +5,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.6] - 2026-11-29
+
+### Fixed
+
+- **Start Sync & Concurrency Lifecycle (`lib.rs`, `App.vue`)**:
+  - Serialized scan and sync startup checks via `AppState::op_lock` so concurrent scans, concurrent syncs, or simultaneous scan + sync invocations are rejected atomically.
+  - Added `ScanTaskGuard` and `SyncTaskGuard` RAII drop guards so `is_scanning` / `is_syncing` flags are always released and `start_sync` emits a terminal `"aborted"` event even if the background task exits abnormally or fails initial device open.
+  - Rejected empty `device_id`, empty `backup_dir`, or empty pending queues up front in `scan_device` and `start_sync`, and prevented `cancelScan()` from resetting `isScanning` before the backend task finishes.
+  - Added `isCancellingScan` state, ignored stale `scan-progress` events after scan ends, disabled device `Refresh` during scans, and disabled destructive skip-list actions while a scan or sync is active.
+- **WPD Enumeration, Memory & Path Resolution (`wpd.rs`)**:
+  - Freed COM `PWSTR` device IDs immediately in `get_connected_devices` even on early error exits, and restricted `ComGuard` cleanup to threads where `CoInitializeEx` returned `S_OK`.
+  - Updated `traverse_object` and `scan_files` to surface the underlying WPD error when top-level storage containers fail `EnumObjects` instead of silently reporting `0` files.
+  - Updated `resolve_path_from_parent` in `find_object_id_by_path` to traverse nested transparent storage-root / `WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT` containers consistently with `traverse_object`.
+  - Removed the redundant `dest_path.exists()` pre-check before atomic `std::fs::rename` and ensured `.part` fragments are removed if `progress_cb` or `rename` fails.
+- **Incomplete Transfer Handling & Path Safety (`sync.rs`)**:
+  - Added `append_troubleshooting_hint` so `"Incomplete transfer"` errors surface the iPhone **Settings > Photos > Transfer to Mac or PC -> Keep Originals** guidance alongside `0x8007065D` hints.
+  - Avoided redundant WPD session reopens and re-downloads once repeated `"Incomplete transfer"` retries return identical byte counts deterministically.
+  - Added `is_safe_relative_path` validation in `execute_sync`, case-insensitive `.part` filtering in `index_backup_directory`, atomic `SKIP_LIST_LOCK` protection for `skip_list.json` operations, and completion emission prior to cancel break when a file finishes renaming right as cancel is requested.
+  - Surfaced `recovered_files` in `ScanResult` so interrupted crash-recovery cleanups are reported in the UI notice.
+- **UI State, Skip List Case Consistency & Progress Display (`App.vue`, `types.ts`)**:
+  - Fixed case-insensitive skip-list lookups (`normalizeSkipKey`, dual exact/lowercase index in `findScannedFile`) and fixed `existing_size != null` checks (handling JSON `null` from Rust `Option::None`) so unskipped `NEW` files are no longer misclassified as `MISMATCH`.
+  - Replaced in-place `shallowRef` element mutation in `clearAllSkipList` with immutable array mapping and index rebuild.
+  - Removed erroneous `total_backup_files` increments during sync, cleared `currentProgress` at sync start, keyed the current-file progress bar (`currentFileBarKey`) to prevent backward CSS transitions between files, clamped `formatBytes` / `formatSpeed` / percent calculations, and updated live sync banners with per-batch counts.
+  - Filtered the Skip List tab by `searchQuery`, auto-switched away from the `"Failed"` tab when `error_count` drops to `0`, restricted the <kbd>S</kbd> skip shortcut against modifier keys and key-repeat, added stale backup-directory change confirmation before syncing, and expanded context-menu edge clamping and window `blur`/`resize` dismissal.
+
+### Added
+
+- **Additional Sync Unit Tests (`sync.rs`)**: Added unit tests for `is_safe_relative_path`, case-insensitive skip-list + crash-recovery classification (`test_skip_list_case_insensitive_and_crash_recovery`), and `append_troubleshooting_hint`.
+
 ## [0.4.5] - 2026-11-28
 
 ### Fixed

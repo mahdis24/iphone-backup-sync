@@ -146,16 +146,19 @@ fn save_skip_list_unlocked(storage_dir: &Path, list: &HashSet<String>) -> Result
     fs::write(&path, json).map_err(|e| format!("Failed to write skip_list.json: {}", e))
 }
 
+/// Atomically loads the skip list under `SKIP_LIST_LOCK`.
 pub fn load_skip_list(storage_dir: &Path) -> HashSet<String> {
     let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_skip_list_unlocked(storage_dir)
 }
 
+/// Atomically writes the skip list under `SKIP_LIST_LOCK`.
 pub fn save_skip_list(storage_dir: &Path, list: &HashSet<String>) -> Result<(), String> {
     let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     save_skip_list_unlocked(storage_dir, list)
 }
 
+/// Normalizes and inserts a relative path into `skip_list.json` under `SKIP_LIST_LOCK`.
 pub fn add_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<String>, String> {
     let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut set = load_skip_list_unlocked(storage_dir);
@@ -169,6 +172,7 @@ pub fn add_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<Str
     Ok(list)
 }
 
+/// Normalizes and removes a relative path from `skip_list.json` under `SKIP_LIST_LOCK`.
 pub fn remove_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<String>, String> {
     let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut set = load_skip_list_unlocked(storage_dir);
@@ -180,6 +184,7 @@ pub fn remove_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<
     Ok(list)
 }
 
+/// Clears all entries in `skip_list.json` under `SKIP_LIST_LOCK`.
 pub fn clear_skip_entries(storage_dir: &Path) -> Result<Vec<String>, String> {
     let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     save_skip_list_unlocked(storage_dir, &HashSet::new())?;
