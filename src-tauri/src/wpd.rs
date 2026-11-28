@@ -59,7 +59,12 @@ pub struct ComGuard {
 impl ComGuard {
     /// Initializes COM multithreaded runtime for the current thread.
     pub fn new() -> Self {
-        let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
+        // S_OK (0x0): we initialized COM on this thread.
+        // S_FALSE (0x1): COM was already initialized by another caller on this thread.
+        // Only call CoUninitialize on drop if WE initialized it (S_OK); calling it
+        // when S_FALSE was returned would decrement the ref-count prematurely.
+        let initialized =
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) } == windows::core::HRESULT(0);
         ComGuard { initialized }
     }
 }
@@ -98,18 +103,36 @@ pub fn get_connected_devices() -> Result<Vec<DeviceInfo>, String> {
         }
 
         let mut device_ids = vec![PWSTR::null(); count as usize];
-        manager
-            .GetDevices(device_ids.as_mut_ptr(), &mut count)
-            .map_err(|e| format!("Failed to enumerate device IDs: {}", e))?;
+        if let Err(e) = manager.GetDevices(device_ids.as_mut_ptr(), &mut count) {
+            // Free any entries WPD may have partially filled before the call failed.
+            for pw in &device_ids {
+                if !pw.is_null() {
+                    CoTaskMemFree(Some(pw.as_ptr() as *const _));
+                }
+            }
+            return Err(format!("Failed to enumerate device IDs: {}", e));
+        }
+
+        // Convert all PnP ID strings to Rust strings up front, freeing COM memory
+        // immediately. This guarantees memory is released even if subsequent property
+        // reads fail or return early.
+        let pnp_string_ids: Vec<String> = device_ids
+            .into_iter()
+            .filter_map(|pw| {
+                if pw.is_null() {
+                    return None;
+                }
+                let s = pw.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(pw.as_ptr() as *const _));
+                if s.is_empty() { None } else { Some(s) }
+            })
+            .collect();
 
         let mut result = Vec::new();
 
-        for pnp_id in device_ids {
-            if pnp_id.is_null() {
-                continue;
-            }
-            let id_str = pnp_id.to_string().unwrap_or_default();
-            let pc_id = PCWSTR(pnp_id.as_ptr());
+        for id_str in pnp_string_ids {
+            let id_u16: Vec<u16> = id_str.encode_utf16().chain(std::iter::once(0)).collect();
+            let pc_id = PCWSTR(id_u16.as_ptr());
 
             let name =
                 read_string_property(|buf, len| manager.GetDeviceFriendlyName(pc_id, buf, len));
@@ -117,8 +140,6 @@ pub fn get_connected_devices() -> Result<Vec<DeviceInfo>, String> {
                 read_string_property(|buf, len| manager.GetDeviceManufacturer(pc_id, buf, len));
             let description =
                 read_string_property(|buf, len| manager.GetDeviceDescription(pc_id, buf, len));
-
-            CoTaskMemFree(Some(pnp_id.as_ptr() as *const _));
 
             let clean_name = clean_unicode_markers(&name);
             let clean_manuf = clean_unicode_markers(&manufacturer);
@@ -223,8 +244,9 @@ where
 
         let scan_keys = create_scan_property_keys();
         let mut all_files = Vec::new();
+        let mut first_root_err: Option<String> = None;
         // Traverse starting from root "DEVICE"
-        traverse_object(
+        let enumerated_any = traverse_object(
             &content,
             &properties,
             scan_keys.as_ref(),
@@ -232,8 +254,19 @@ where
             "",
             &mut all_files,
             cancel_flag,
+            &mut first_root_err,
             &mut on_progress,
         )?;
+
+        if !enumerated_any && all_files.is_empty() {
+            let detail = first_root_err
+                .map(|e| format!(" ({})", e))
+                .unwrap_or_default();
+            return Err(format!(
+                "No accessible storage containers were found on the device{}. Please ensure your iPhone is unlocked and trusted.",
+                detail
+            ));
+        }
 
         Ok(all_files)
     }
@@ -263,8 +296,9 @@ unsafe fn traverse_object<F>(
     current_rel_path: &str,
     collected: &mut Vec<DeviceFile>,
     cancel_flag: &AtomicBool,
+    first_root_err: &mut Option<String>,
     on_progress: &mut F,
-) -> Result<(), String>
+) -> Result<bool, String>
 where
     F: FnMut(&str, Option<&DeviceFile>),
 {
@@ -280,7 +314,9 @@ where
                 Err(e) => {
                     // Top-level non-storage functional objects under DEVICE may not support enumeration,
                     // but failing on DEVICE itself or inside a media folder must surface an error rather than
-                    // silently returning a truncated scan.
+                    // silently returning a truncated scan. For top-level functional containers directly under
+                    // DEVICE (e.g. localized "Internal Storage"), returning Ok(false) allows the parent
+                    // DEVICE loop to detect if no storage container succeeded and surface the underlying error.
                     if parent_id == "DEVICE" || !current_rel_path.is_empty() {
                         let label = if current_rel_path.is_empty() {
                             parent_id
@@ -289,9 +325,14 @@ where
                         };
                         return Err(format!("Failed to enumerate folder '{}': {}", label, e));
                     }
-                    return Ok(());
+                    if first_root_err.is_none() {
+                        *first_root_err = Some(e.to_string());
+                    }
+                    return Ok(false);
                 }
             };
+
+        let mut enumerated_any_child = parent_id != "DEVICE";
 
         loop {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -363,7 +404,7 @@ where
                         on_progress(&next_rel_path, None);
                     }
 
-                    traverse_object(
+                    if traverse_object(
                         content,
                         properties,
                         scan_keys,
@@ -371,10 +412,14 @@ where
                         &next_rel_path,
                         collected,
                         cancel_flag,
+                        first_root_err,
                         on_progress,
-                    )?;
+                    )? {
+                        enumerated_any_child = true;
+                    }
                 } else {
                     // It is a file
+                    enumerated_any_child = true;
                     let file_size: u64 = values
                         .GetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE)
                         .unwrap_or(0);
@@ -401,7 +446,7 @@ where
             }
         }
 
-        Ok(())
+        Ok(enumerated_any_child)
     }
 }
 
@@ -503,7 +548,11 @@ where
                     0.0
                 };
                 last_progress_time = now;
-                progress_cb(bytes_copied, expected_size, speed_bps)?;
+                if let Err(e) = progress_cb(bytes_copied, expected_size, speed_bps) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&part_path);
+                    return Err(e);
+                }
             }
         }
 
@@ -523,11 +572,11 @@ where
             ));
         }
 
-        // Rename .part to final destination
-        if dest_path.exists() {
-            let _ = std::fs::remove_file(dest_path);
-        }
+        // Rename .part to final destination.
+        // On NTFS, rename() atomically replaces the target if it already exists, so the
+        // exists()/remove_file() pre-check is unnecessary and introduces a TOCTOU race.
         std::fs::rename(&part_path, dest_path).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
             format_disk_io_error(
                 &format!("Failed to rename {:?} to {:?}", part_path, dest_path),
                 &e,
@@ -676,6 +725,8 @@ unsafe fn create_scan_property_keys() -> Option<IPortableDeviceKeyCollection> {
     Some(keys)
 }
 
+const MAX_TRANSPARENT_ROOT_HOPS: usize = 4;
+
 unsafe fn resolve_path_from_parent(
     content: &IPortableDeviceContent,
     properties: &IPortableDeviceProperties,
@@ -683,6 +734,7 @@ unsafe fn resolve_path_from_parent(
     root_parent_id: &str,
     parts: &[&str],
     cancel_flag: &AtomicBool,
+    transparent_hops_remaining: usize,
 ) -> Option<String> {
     let mut current_parent = root_parent_id.to_string();
 
@@ -703,6 +755,7 @@ unsafe fn resolve_path_from_parent(
             };
 
         let mut matched_child: Option<(String, bool)> = None;
+        let mut transparent_roots: Vec<String> = Vec::new();
 
         loop {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -727,12 +780,18 @@ unsafe fn resolve_path_from_parent(
 
                 if let Ok(values) = unsafe { properties.GetValues(pc_child, lookup_keys) } {
                     let clean_child_name = unsafe { read_object_display_name(&values) };
+                    let content_type = unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }
+                        .unwrap_or_default();
+                    let is_folder = content_type == WPD_CONTENT_TYPE_FOLDER
+                        || content_type == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
+
                     if clean_child_name.eq_ignore_ascii_case(segment) {
-                        let content_type = unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }
-                            .unwrap_or_default();
-                        let is_folder = content_type == WPD_CONTENT_TYPE_FOLDER
-                            || content_type == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
                         matched_child = Some((child_id, is_folder));
+                    } else if is_folder
+                        && (content_type == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT
+                            || clean_child_name.eq_ignore_ascii_case("Internal Storage"))
+                    {
+                        transparent_roots.push(child_id);
                     }
                 }
             }
@@ -752,7 +811,27 @@ unsafe fn resolve_path_from_parent(
                 }
                 current_parent = child_id;
             }
-            None => return None,
+            None => {
+                // Mirror traverse_object's storage-root skipping when matching path segments.
+                if transparent_hops_remaining > 0 {
+                    for root_id in transparent_roots {
+                        if let Some(found) = unsafe {
+                            resolve_path_from_parent(
+                                content,
+                                properties,
+                                lookup_keys,
+                                &root_id,
+                                &parts[i..],
+                                cancel_flag,
+                                transparent_hops_remaining - 1,
+                            )
+                        } {
+                            return Some(found);
+                        }
+                    }
+                }
+                return None;
+            }
         }
     }
 
@@ -826,6 +905,7 @@ pub fn find_object_id_by_path(
                 &storage_id,
                 &parts,
                 cancel_flag,
+                MAX_TRANSPARENT_ROOT_HOPS,
             ) {
                 return Ok(Some(found));
             }

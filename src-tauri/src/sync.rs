@@ -1,12 +1,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use walkdir::WalkDir;
 
 use crate::wpd::{DeviceFile, stream_file_to_disk};
+
+/// Serializes read-modify-write access to `skip_list.json` across concurrent
+/// commands and background sync workers.
+static SKIP_LIST_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileClassification {
@@ -59,6 +63,9 @@ pub struct ScanResult {
     pub files: Vec<ScannedFile>,
     pub summary: ScanSummary,
     pub skip_list: Vec<String>,
+    /// Relative paths of files whose incomplete transfers were cleaned up on startup
+    /// (crash recovery). These files will appear as NEW in the scan and can be re-synced.
+    pub recovered_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +92,24 @@ pub fn normalize_rel_path(p: &str) -> String {
     p.replace('\\', "/").trim_start_matches('/').to_string()
 }
 
+/// Validates that a relative destination path contains only normal path segments
+/// and cannot traverse outside the backup root directory.
+pub fn is_safe_relative_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut has_component = false;
+    for comp in Path::new(trimmed).components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    has_component
+}
+
 pub fn get_skip_list_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join("skip_list.json")
 }
@@ -93,7 +118,7 @@ pub fn get_lock_file_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join("current_copying.tmp")
 }
 
-pub fn load_skip_list(storage_dir: &Path) -> HashSet<String> {
+fn load_skip_list_unlocked(storage_dir: &Path) -> HashSet<String> {
     let path = get_skip_list_path(storage_dir);
     let list: Option<Vec<String>> = fs::read_to_string(&path)
         .ok()
@@ -102,14 +127,15 @@ pub fn load_skip_list(storage_dir: &Path) -> HashSet<String> {
     if let Some(entries) = list {
         entries
             .into_iter()
-            .map(|s| normalize_rel_path(&s))
+            .map(|s| normalize_rel_path(&s).to_lowercase())
+            .filter(|s| !s.is_empty())
             .collect()
     } else {
         HashSet::new()
     }
 }
 
-pub fn save_skip_list(storage_dir: &Path, list: &HashSet<String>) -> Result<(), String> {
+fn save_skip_list_unlocked(storage_dir: &Path, list: &HashSet<String>) -> Result<(), String> {
     let path = get_skip_list_path(storage_dir);
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -118,6 +144,46 @@ pub fn save_skip_list(storage_dir: &Path, list: &HashSet<String>) -> Result<(), 
     vec.sort();
     let json = serde_json::to_string_pretty(&vec).map_err(|e| e.to_string())?;
     fs::write(&path, json).map_err(|e| format!("Failed to write skip_list.json: {}", e))
+}
+
+pub fn load_skip_list(storage_dir: &Path) -> HashSet<String> {
+    let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_skip_list_unlocked(storage_dir)
+}
+
+pub fn save_skip_list(storage_dir: &Path, list: &HashSet<String>) -> Result<(), String> {
+    let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_skip_list_unlocked(storage_dir, list)
+}
+
+pub fn add_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<String>, String> {
+    let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = load_skip_list_unlocked(storage_dir);
+    let norm = normalize_rel_path(relative_path).to_lowercase();
+    if !norm.is_empty() {
+        set.insert(norm);
+        save_skip_list_unlocked(storage_dir, &set)?;
+    }
+    let mut list: Vec<String> = set.into_iter().collect();
+    list.sort();
+    Ok(list)
+}
+
+pub fn remove_skip_entry(storage_dir: &Path, relative_path: &str) -> Result<Vec<String>, String> {
+    let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = load_skip_list_unlocked(storage_dir);
+    let norm = normalize_rel_path(relative_path).to_lowercase();
+    set.remove(&norm);
+    save_skip_list_unlocked(storage_dir, &set)?;
+    let mut list: Vec<String> = set.into_iter().collect();
+    list.sort();
+    Ok(list)
+}
+
+pub fn clear_skip_entries(storage_dir: &Path) -> Result<Vec<String>, String> {
+    let _guard = SKIP_LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_skip_list_unlocked(storage_dir, &HashSet::new())?;
+    Ok(Vec::new())
 }
 
 pub fn remove_part_file(target_path: &Path) {
@@ -213,7 +279,7 @@ where
         if let (Ok(rel), Ok(meta)) = (entry.path().strip_prefix(backup_dir), entry.metadata()) {
             let norm = normalize_rel_path(&rel.to_string_lossy());
             // Ignore incomplete .part fragments
-            if norm.ends_with(".part") {
+            if norm.to_ascii_lowercase().ends_with(".part") {
                 continue;
             }
             let lower = norm.to_lowercase();
@@ -245,8 +311,11 @@ pub fn diff_and_classify_files<F>(
 where
     F: FnMut(usize, usize),
 {
-    // Check crash recovery first
-    let _ = handle_crash_recovery(storage_dir);
+    // Check crash recovery first; collect any path that was cleaned up for user feedback.
+    let mut recovered_files = Vec::new();
+    if let Some(recovered) = handle_crash_recovery(storage_dir) {
+        recovered_files.push(recovered);
+    }
 
     let skip_set = load_skip_list(storage_dir);
 
@@ -269,7 +338,7 @@ where
         }
 
         let norm_rel = normalize_rel_path(&item.relative_path);
-        let in_skip = skip_set.contains(&norm_rel) || skip_set.contains(&norm_rel.to_lowercase());
+        let in_skip = skip_set.contains(&norm_rel.to_lowercase());
 
         let lower_rel = norm_rel.to_lowercase();
         let existing_entry = backup_index.get(&lower_rel);
@@ -351,6 +420,7 @@ where
         files: scanned_files,
         summary,
         skip_list,
+        recovered_files,
     })
 }
 
@@ -386,6 +456,34 @@ pub fn is_fatal_disk_error(err: &str) -> bool {
         || lower.contains("os error 112")
         || lower.contains("os error 39")
         || lower.contains("not enough space")
+}
+
+/// Returns `true` when an error indicates a stream stopped before delivering `expected_size` bytes.
+pub fn is_incomplete_transfer_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("incomplete transfer")
+}
+
+/// Appends an actionable iPhone/USB troubleshooting hint to known error classes.
+pub fn append_troubleshooting_hint(err: String, consecutive_session_errors: usize) -> String {
+    if err.contains("hint:") {
+        return err;
+    }
+    let lower = err.to_ascii_lowercase();
+    if is_incomplete_transfer_error(&lower) {
+        format!(
+            "{} (hint: on iPhone go to Settings > Photos > Transfer to Mac or PC and select 'Keep Originals' to avoid HEIC-to-JPG size mismatches)",
+            err
+        )
+    } else if consecutive_session_errors >= MAX_EAGER_SESSION_REOPENS
+        && lower.contains("0x8007065d")
+    {
+        format!(
+            "{} (hint: ensure iCloud 'Download and Keep Originals' is enabled, 'Transfer to Mac or PC' is 'Keep Originals', and try a direct USB port)",
+            err
+        )
+    } else {
+        err
+    }
 }
 
 /// Returns `true` when a WPD/MTP error may stem from a stale object ID,
@@ -487,6 +585,7 @@ where
     let mut was_cancelled = false;
     let mut fatal_abort_error: Option<String> = None;
     let mut consecutive_session_errors: usize = 0;
+    let mut repeated_incomplete_mismatches: usize = 0;
     let mut last_copy_emit: Option<std::time::Instant> = None;
 
     for (index, file_item) in files_to_sync.iter().enumerate() {
@@ -499,6 +598,24 @@ where
         controller
             .abort_or_skip_flag
             .store(false, Ordering::Relaxed);
+
+        if !is_safe_relative_path(&file_item.target_relative_path) {
+            on_progress(SyncProgressPayload {
+                current_file_index: index + 1,
+                total_files,
+                filename: file_item.filename.clone(),
+                relative_path: file_item.relative_path.clone(),
+                bytes_copied: 0,
+                total_bytes: file_item.size,
+                status: "error".to_string(),
+                speed_bytes_sec: 0.0,
+                error: Some(format!(
+                    "Unsafe target relative path rejected: {}",
+                    file_item.target_relative_path
+                )),
+            });
+            continue;
+        }
 
         let dest_path = backup_dir.join(&file_item.target_relative_path);
 
@@ -550,11 +667,22 @@ where
 
         // If transfer failed due to a recoverable WPD/MTP error, reset the WPD session
         // (closing the old handle first) and/or resolve a fresh object ID before retrying.
-        if let Err(ref err) = stream_res
+        // Skip redundant session reopens/re-downloads once repeated "Incomplete transfer"
+        // retries are confirmed deterministic (e.g. iOS HEIC-to-JPG transcoding size mismatch).
+        let is_incomplete = stream_res
+            .as_ref()
+            .err()
+            .is_some_and(|e| is_incomplete_transfer_error(e));
+        let skip_deterministic_retry =
+            is_incomplete && repeated_incomplete_mismatches >= MAX_EAGER_SESSION_REOPENS;
+
+        if !skip_deterministic_retry
+            && let Err(ref err) = stream_res
             && !controller.abort_or_skip_flag.load(Ordering::Relaxed)
             && !controller.cancel_sync_flag.load(Ordering::Relaxed)
             && is_recoverable_wpd_error(err)
         {
+            let initial_err = err.clone();
             consecutive_session_errors += 1;
             let mut reopened = false;
 
@@ -600,20 +728,24 @@ where
                         &mut last_copy_emit,
                         &mut on_progress,
                     );
+                    if is_incomplete
+                        && !controller.abort_or_skip_flag.load(Ordering::Relaxed)
+                        && !controller.cancel_sync_flag.load(Ordering::Relaxed)
+                    {
+                        if let Err(ref retry_err) = stream_res
+                            && *retry_err == initial_err
+                        {
+                            repeated_incomplete_mismatches += 1;
+                        } else {
+                            repeated_incomplete_mismatches = 0;
+                        }
+                    }
                 }
             }
         }
 
         // Always clean up lock file after file finishes, fails, or cancels
         let _ = fs::remove_file(&lock_path);
-
-        // Check if user requested cancellation of the whole sync
-        if controller.cancel_sync_flag.load(Ordering::Relaxed) {
-            was_cancelled = true;
-            remove_part_file(&dest_path);
-            // DO NOT add to skip list! This was a stop/cancel, not a skip.
-            break;
-        }
 
         match stream_res {
             Ok(()) => {
@@ -629,17 +761,28 @@ where
                     speed_bytes_sec: 0.0,
                     error: None,
                 });
+                // If user cancelled while the final rename was completing, report the
+                // completed file first and then stop before starting the next file.
+                if controller.cancel_sync_flag.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    break;
+                }
             }
             Err(err) => {
                 remove_part_file(&dest_path);
+
+                // Check if user requested cancellation of the whole sync
+                if controller.cancel_sync_flag.load(Ordering::Relaxed) {
+                    was_cancelled = true;
+                    // DO NOT add to skip list! This was a stop/cancel, not a skip.
+                    break;
+                }
 
                 let is_skipped = err.contains("Aborted")
                     || controller.abort_or_skip_flag.load(Ordering::Relaxed);
                 if is_skipped {
                     // User explicitly skipped this file (via shortcut or Skip Current button)
-                    let mut list = load_skip_list(storage_dir);
-                    list.insert(normalize_rel_path(&file_item.relative_path));
-                    let _ = save_skip_list(storage_dir, &list);
+                    let _ = add_skip_entry(storage_dir, &file_item.relative_path);
 
                     on_progress(SyncProgressPayload {
                         current_file_index: index + 1,
@@ -654,17 +797,7 @@ where
                     });
                 } else {
                     let is_disk_full = is_fatal_disk_error(&err);
-                    let final_err = if consecutive_session_errors >= MAX_EAGER_SESSION_REOPENS
-                        && err.to_ascii_lowercase().contains("0x8007065d")
-                        && !err.contains("hint:")
-                    {
-                        format!(
-                            "{} (hint: ensure iCloud 'Download and Keep Originals' is enabled, 'Transfer to Mac or PC' is 'Keep Originals', and try a direct USB port)",
-                            err
-                        )
-                    } else {
-                        err
-                    };
+                    let final_err = append_troubleshooting_hint(err, consecutive_session_errors);
 
                     on_progress(SyncProgressPayload {
                         current_file_index: index + 1,
@@ -832,7 +965,105 @@ mod tests {
             result.files[1].target_relative_path,
             "DCIM/100APPLE/IMG_0002_new.JPG"
         );
+        assert!(result.recovered_files.is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_is_safe_relative_path() {
+        assert!(is_safe_relative_path("DCIM/100APPLE/IMG_0001.JPG"));
+        assert!(is_safe_relative_path("IMG_0001.JPG"));
+        assert!(!is_safe_relative_path(""));
+        assert!(!is_safe_relative_path("   "));
+        assert!(!is_safe_relative_path("../secret.txt"));
+        assert!(!is_safe_relative_path("DCIM/../../secret.txt"));
+        assert!(!is_safe_relative_path("/abs/path.jpg"));
+        assert!(!is_safe_relative_path("C:\\Windows\\System32\\cmd.exe"));
+    }
+
+    #[test]
+    fn test_skip_list_case_insensitive_and_crash_recovery() {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "iphone_backup_sync_skip_recovery_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&temp_dir);
+        fs::create_dir_all(&temp_dir).unwrap();
+
+        // Add mixed-case path and confirm case-insensitive lookup & removal
+        let added = add_skip_entry(&temp_dir, "\\DCIM\\100APPLE\\IMG_SKIP.JPG").unwrap();
+        assert_eq!(added, vec!["dcim/100apple/img_skip.jpg".to_string()]);
+
+        // Simulate crash recovery lock + .part file
+        let target_file = temp_dir.join("DCIM/100APPLE/IMG_CRASH.JPG");
+        fs::create_dir_all(target_file.parent().unwrap()).unwrap();
+        let part_file = crate::wpd::get_part_path(&target_file);
+        fs::write(&part_file, b"partial").unwrap();
+        let lock_info = CopyingLockInfo {
+            relative_path: "DCIM/100APPLE/IMG_CRASH.JPG".to_string(),
+            target_path: target_file.to_string_lossy().to_string(),
+            timestamp: 12345,
+        };
+        fs::write(
+            get_lock_file_path(&temp_dir),
+            serde_json::to_string(&lock_info).unwrap(),
+        )
+        .unwrap();
+
+        let iphone_files = vec![
+            DeviceFile {
+                object_id: "o1".to_string(),
+                relative_path: "DCIM/100APPLE/IMG_SKIP.JPG".to_string(),
+                filename: "IMG_SKIP.JPG".to_string(),
+                size: 100,
+            },
+            DeviceFile {
+                object_id: "o2".to_string(),
+                relative_path: "DCIM/100APPLE/IMG_CRASH.JPG".to_string(),
+                filename: "IMG_CRASH.JPG".to_string(),
+                size: 200,
+            },
+        ];
+
+        let backup_index = HashMap::new();
+        let cancel = AtomicBool::new(false);
+        let result =
+            diff_and_classify_files(&iphone_files, &backup_index, &temp_dir, &cancel, |_, _| {})
+                .unwrap();
+
+        assert!(!part_file.exists());
+        assert_eq!(
+            result.recovered_files,
+            vec!["DCIM/100APPLE/IMG_CRASH.JPG".to_string()]
+        );
+        assert_eq!(result.files[0].status, FileClassification::Skipped);
+        assert_eq!(result.files[1].status, FileClassification::New);
+
+        let after_remove = remove_skip_entry(&temp_dir, "DCIM/100APPLE/IMG_SKIP.JPG").unwrap();
+        assert!(after_remove.is_empty());
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_append_troubleshooting_hint() {
+        let incomplete = append_troubleshooting_hint(
+            "Incomplete transfer: received 2221739 of 2477009 bytes (stream terminated prematurely)"
+                .to_string(),
+            0,
+        );
+        assert!(incomplete.contains("Keep Originals"));
+        assert!(incomplete.contains("hint:"));
+
+        let wpd_err = append_troubleshooting_hint(
+            "Failed to get file stream for o1: (0x8007065D)".to_string(),
+            MAX_EAGER_SESSION_REOPENS,
+        );
+        assert!(wpd_err.contains("Download and Keep Originals"));
+
+        let disk_err =
+            append_troubleshooting_hint("Disk write error: Access denied".to_string(), 5);
+        assert_eq!(disk_err, "Disk write error: Access denied");
     }
 }

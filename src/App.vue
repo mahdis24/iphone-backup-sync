@@ -22,15 +22,27 @@ import type {
 
 // App state & persistence
 const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
-const savedPath =
-  typeof window !== 'undefined' ?
-    localStorage.getItem(STORAGE_KEY_BACKUP_PATH)
-  : null
-const backupPath = ref<string>(savedPath || 'C:\\iPhoneBackup')
+function loadSavedBackupPath(): string | null {
+  try {
+    const val =
+      typeof window !== 'undefined' ?
+        localStorage.getItem(STORAGE_KEY_BACKUP_PATH)
+      : null
+    return val && val.trim() ? val.trim() : null
+  } catch {
+    return null
+  }
+}
+const backupPath = ref<string>(loadSavedBackupPath() || 'C:\\iPhoneBackup')
+const lastScannedBackupDir = ref<string | null>(null)
 
 watch(backupPath, (val) => {
-  if (typeof window !== 'undefined' && val) {
-    localStorage.setItem(STORAGE_KEY_BACKUP_PATH, val)
+  try {
+    if (typeof window !== 'undefined' && val) {
+      localStorage.setItem(STORAGE_KEY_BACKUP_PATH, val)
+    }
+  } catch {
+    // Ignore storage errors in restricted webview contexts
   }
 })
 
@@ -40,12 +52,26 @@ const isRefreshingDevices = ref(false)
 
 // Scan & File state
 const isScanning = ref(false)
+const isCancellingScan = ref(false)
 const scanProgress = ref<ScanProgressPayload | null>(null)
 const scannedFiles = shallowRef<ScannedFile[]>([])
 const filesVersion = ref(0)
 let versionBumpTimer: ReturnType<typeof setTimeout> | null = null
 let scannedFileIndexByPath = new Map<string, number>()
+let scannedFileIndexByLowerPath = new Map<string, number>()
 const skipList = ref<string[]>([])
+
+function normalizeSkipKey(path: string): string {
+  return path.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase()
+}
+
+const skipListSet = computed(() => {
+  return new Set(skipList.value.map(normalizeSkipKey))
+})
+
+function isInSkipList(path: string): boolean {
+  return skipListSet.value.has(normalizeSkipKey(path))
+}
 
 function scheduleFilesVersionBump() {
   if (versionBumpTimer !== null) return
@@ -64,15 +90,24 @@ function flushFilesVersionBump() {
 }
 
 function rebuildScannedFileIndex(files: ScannedFile[]) {
-  const next = new Map<string, number>()
+  const exact = new Map<string, number>()
+  const lower = new Map<string, number>()
   for (let i = 0; i < files.length; i++) {
-    next.set(files[i].relative_path, i)
+    exact.set(files[i].relative_path, i)
+    const lowerKey = normalizeSkipKey(files[i].relative_path)
+    if (!lower.has(lowerKey)) {
+      lower.set(lowerKey, i)
+    }
   }
-  scannedFileIndexByPath = next
+  scannedFileIndexByPath = exact
+  scannedFileIndexByLowerPath = lower
 }
 
 function findScannedFile(relativePath: string): ScannedFile | undefined {
-  const idx = scannedFileIndexByPath.get(relativePath)
+  let idx = scannedFileIndexByPath.get(relativePath)
+  if (idx === undefined) {
+    idx = scannedFileIndexByLowerPath.get(normalizeSkipKey(relativePath))
+  }
   return idx !== undefined ? scannedFiles.value[idx] : undefined
 }
 const summary = ref<ScanSummary>({
@@ -89,8 +124,27 @@ const summary = ref<ScanSummary>({
 const isSyncing = ref(false)
 const isCancellingSync = ref(false)
 const currentProgress = ref<SyncProgressPayload | null>(null)
+const currentFileBarKey = ref(0)
+let prevProgressPath = ''
+let prevProgressBytes = 0
+let batchErrorCount = 0
 const syncError = ref<string | null>(null)
 const syncNotice = ref<string | null>(null)
+
+function resetCurrentFileBarTracking() {
+  currentFileBarKey.value++
+  prevProgressPath = ''
+  prevProgressBytes = 0
+}
+
+function updateLiveSyncNotice(payload: SyncProgressPayload) {
+  if (isCancellingSync.value || payload.total_files <= 0) return
+  const base = `Syncing ${payload.current_file_index.toLocaleString()} / ${payload.total_files.toLocaleString()} files...`
+  syncNotice.value =
+    batchErrorCount > 0 ?
+      `${base} (${batchErrorCount.toLocaleString()} failed)`
+    : base
+}
 
 // UI Tabs & Filters
 type TabType = 'pending' | 'new' | 'mismatch' | 'errors' | 'skiplist' | 'all'
@@ -154,6 +208,7 @@ let unlistenScan: UnlistenFn | null = null
 
 // Load connected devices
 async function refreshDevices() {
+  if (isRefreshingDevices.value || isSyncing.value || isScanning.value) return
   isRefreshingDevices.value = true
   try {
     const list = await invoke<DeviceInfo[]>('get_devices')
@@ -227,10 +282,14 @@ async function addToSkipList(path: string) {
     if (file) {
       transitionFileStatus(file, 'SKIPPED')
       flushFilesVersionBump()
+      if ((summary.value.error_count || 0) === 0) {
+        syncError.value = null
+      }
     }
     syncNotice.value = `File "${path.split('/').pop()}" added to skip list.`
   } catch (err: unknown) {
     console.error('Failed to add to skip list:', err)
+    syncError.value = getErrorMessage(err, 'Failed to add file to skip list')
   }
 }
 
@@ -245,7 +304,7 @@ async function removeFromSkipList(path: string) {
     const file = findScannedFile(path)
     if (file && file.status === 'SKIPPED') {
       const restoredStatus: FileClassification =
-        file.existing_size !== undefined ?
+        file.existing_size != null ?
           file.existing_size === file.size ?
             'VERIFIED_IGNORED'
           : 'MISMATCH'
@@ -256,31 +315,37 @@ async function removeFromSkipList(path: string) {
     syncNotice.value = `File "${path.split('/').pop()}" removed from skip list.`
   } catch (err: unknown) {
     console.error('Failed to remove from skip list:', err)
+    syncError.value = getErrorMessage(err, 'Failed to remove file from skip list')
   }
 }
 
 // Clear all skip list
 async function clearAllSkipList() {
+  if (isSyncing.value || isScanning.value) return
   if (!confirm('Are you sure you want to clear the entire skip list?')) return
   try {
     await invoke<string[]>('clear_skip_list')
     skipList.value = []
-    // Reset any skipped files in scan
-    for (const f of scannedFiles.value) {
-      if (f.status === 'SKIPPED') {
-        if (f.existing_size !== undefined) {
-          f.status =
-            f.existing_size === f.size ? 'VERIFIED_IGNORED' : 'MISMATCH'
-        } else {
-          f.status = 'NEW'
-        }
-      }
-    }
+    // Replace the array instead of mutating elements in-place: scannedFiles is a
+    // shallowRef, so only the array reference is tracked - direct element mutation
+    // bypasses Vue's reactivity system.
+    scannedFiles.value = scannedFiles.value.map((f) => {
+      if (f.status !== 'SKIPPED') return f
+      const restoredStatus: FileClassification =
+        f.existing_size != null
+          ? f.existing_size === f.size
+            ? 'VERIFIED_IGNORED'
+            : 'MISMATCH'
+          : 'NEW'
+      return { ...f, status: restoredStatus }
+    })
+    rebuildScannedFileIndex(scannedFiles.value)
     updateSummaryCounts()
     flushFilesVersionBump()
     syncNotice.value = 'Skip list cleared.'
-  } catch (err) {
+  } catch (err: unknown) {
     console.error('Failed to clear skip list:', err)
+    syncError.value = getErrorMessage(err, 'Failed to clear skip list')
   }
 }
 
@@ -325,16 +390,19 @@ const scanBadgeText = computed(() => {
 
 // Start device scan
 async function scanDevice() {
+  if (isScanning.value || isSyncing.value) return
   if (!selectedDevice.value) {
     alert('Please connect your iPhone and click Refresh Devices first.')
     return
   }
-  if (!backupPath.value.trim()) {
+  const trimmedBackupDir = backupPath.value.trim()
+  if (!trimmedBackupDir) {
     alert('Please specify a backup directory.')
     return
   }
 
   isScanning.value = true
+  isCancellingScan.value = false
   scanProgress.value = {
     stage: 'connecting',
     message: 'Opening session with iPhone...',
@@ -348,9 +416,10 @@ async function scanDevice() {
   try {
     const result = await invoke<ScanResult>('scan_device', {
       deviceId: selectedDevice.value.id,
-      backupDir: backupPath.value
+      backupDir: trimmedBackupDir
     })
     scannedFiles.value = result.files
+    lastScannedBackupDir.value = trimmedBackupDir
     rebuildScannedFileIndex(result.files)
     resetTableScroll()
     flushFilesVersionBump()
@@ -359,7 +428,12 @@ async function scanDevice() {
       error_count: 0
     }
     skipList.value = result.skip_list
-    syncNotice.value = `Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+    if (result.recovered_files && result.recovered_files.length > 0) {
+      const count = result.recovered_files.length
+      syncNotice.value = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced. Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+    } else {
+      syncNotice.value = `Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+    }
   } catch (err: unknown) {
     const msg = getErrorMessage(err, 'Scan failed')
     if (msg.toLowerCase().includes('cancel')) {
@@ -369,31 +443,48 @@ async function scanDevice() {
     }
   } finally {
     isScanning.value = false
+    isCancellingScan.value = false
     scanProgress.value = null
   }
 }
 
 // Cancel ongoing device scan
 async function cancelScan() {
-  if (!isScanning.value) return
+  if (!isScanning.value || isCancellingScan.value) return
+  isCancellingScan.value = true
   try {
     await invoke('cancel_scan')
     syncNotice.value = 'Cancelling scan...'
   } catch (err: unknown) {
     console.error('Failed to cancel scan:', err)
-  } finally {
-    isScanning.value = false
-    scanProgress.value = null
+    isCancellingScan.value = false
   }
+  // Note: isScanning, isCancellingScan, and scanProgress are reset by scanDevice()'s
+  // finally block, which awaits the backend result. Resetting isScanning here would
+  // create a race where a new scan could start before the backend task has stopped.
 }
 
 // Start sync of all pending files
 async function startSync() {
+  if (isSyncing.value || isScanning.value) return
   if (!selectedDevice.value) {
     alert('No device selected')
     return
   }
-  if (isSyncing.value) return
+  const trimmedBackupDir = backupPath.value.trim()
+  if (!trimmedBackupDir) {
+    alert('Please specify a backup directory.')
+    return
+  }
+  if (
+    lastScannedBackupDir.value !== null &&
+    trimmedBackupDir !== lastScannedBackupDir.value &&
+    !confirm(
+      'The backup directory changed since the last scan. Please re-scan to avoid skipping or misclassifying files.\n\nContinue syncing anyway?'
+    )
+  ) {
+    return
+  }
 
   const pending = scannedFiles.value.filter(
     (f) => f.status === 'NEW' || f.status === 'MISMATCH' || f.status === 'ERROR'
@@ -407,13 +498,16 @@ async function startSync() {
 
   isSyncing.value = true
   isCancellingSync.value = false
+  currentProgress.value = null
+  batchErrorCount = 0
+  resetCurrentFileBarTracking()
   syncError.value = null
   syncNotice.value = `Starting sync of ${pending.length} files...`
 
   try {
     await invoke('start_sync', {
       deviceId: selectedDevice.value.id,
-      backupDir: backupPath.value,
+      backupDir: trimmedBackupDir,
       files: pending
     })
   } catch (err: unknown) {
@@ -433,8 +527,26 @@ async function syncThisFile(file: ScannedFile) {
     )
     return
   }
+  if (isScanning.value) {
+    alert('A scan is currently in progress. Please wait for it to finish.')
+    return
+  }
   if (!selectedDevice.value) {
     alert('No device selected')
+    return
+  }
+  const trimmedBackupDir = backupPath.value.trim()
+  if (!trimmedBackupDir) {
+    alert('Please specify a backup directory.')
+    return
+  }
+  if (
+    lastScannedBackupDir.value !== null &&
+    trimmedBackupDir !== lastScannedBackupDir.value &&
+    !confirm(
+      'The backup directory changed since the last scan. Re-scanning is recommended first.\n\nContinue syncing this file anyway?'
+    )
+  ) {
     return
   }
 
@@ -449,13 +561,16 @@ async function syncThisFile(file: ScannedFile) {
 
   isSyncing.value = true
   isCancellingSync.value = false
+  currentProgress.value = null
+  batchErrorCount = 0
+  resetCurrentFileBarTracking()
   syncError.value = null
   syncNotice.value = `Syncing "${file.filename}"...`
 
   try {
     await invoke('start_sync', {
       deviceId: selectedDevice.value.id,
-      backupDir: backupPath.value,
+      backupDir: trimmedBackupDir,
       files: [singleFile]
     })
   } catch (err: unknown) {
@@ -469,10 +584,8 @@ async function syncThisFile(file: ScannedFile) {
 // Toggle skip status for row context menu
 async function toggleSkipForFile(file: ScannedFile) {
   closeContextMenu()
-  if (
-    skipList.value.includes(file.relative_path) ||
-    file.status === 'SKIPPED'
-  ) {
+  if (isSyncing.value || isScanning.value) return
+  if (isInSkipList(file.relative_path) || file.status === 'SKIPPED') {
     await removeFromSkipList(file.relative_path)
   } else {
     await addToSkipList(file.relative_path)
@@ -482,8 +595,8 @@ async function toggleSkipForFile(file: ScannedFile) {
 // Context menu open/close
 function openRowContextMenu(e: MouseEvent, file: ScannedFile) {
   contextMenuFile.value = file
-  const menuWidth = 190
-  const menuHeight = 110
+  const menuWidth = 220
+  const menuHeight = 120
   const x = Math.min(e.clientX, window.innerWidth - menuWidth - 10)
   const y = Math.min(e.clientY, window.innerHeight - menuHeight - 10)
   contextMenuX.value = Math.max(10, x)
@@ -562,12 +675,6 @@ function transitionFileStatus(
       summary.value.error_count = (summary.value.error_count || 0) + 1
     }
 
-    if (
-      nextStatus === 'VERIFIED_IGNORED' &&
-      prevStatus !== 'VERIFIED_IGNORED'
-    ) {
-      summary.value.total_backup_files += 1
-    }
     file.status = nextStatus
   }
 
@@ -604,18 +711,36 @@ function updateSummaryCounts() {
 
 // Formatter utilities
 function formatBytes(bytes: number, decimals = 1): string {
-  if (bytes === 0) return '0 B'
+  if (!bytes || bytes <= 0 || !isFinite(bytes)) return '0 B'
   const k = 1024
   const dm = decimals < 0 ? 0 : decimals
   const sizes = ['B', 'KB', 'MB', 'GB', 'TB']
-  const i = Math.floor(Math.log(bytes) / Math.log(k))
+  const i = Math.max(
+    0,
+    Math.min(sizes.length - 1, Math.floor(Math.log(bytes) / Math.log(k)))
+  )
   return parseFloat((bytes / Math.pow(k, i)).toFixed(dm)) + ' ' + sizes[i]
 }
 
 function formatSpeed(bytesPerSec: number): string {
-  if (bytesPerSec <= 0) return '0 KB/s'
+  if (!bytesPerSec || bytesPerSec <= 0 || !isFinite(bytesPerSec)) return '0 KB/s'
   return `${formatBytes(bytesPerSec, 1)}/s`
 }
+
+const filteredSkipList = computed(() => {
+  const q = searchQuery.value.toLowerCase().trim()
+  if (!q) return skipList.value
+  return skipList.value.filter((path) => path.toLowerCase().includes(q))
+})
+
+watch(
+  () => summary.value.error_count,
+  (count) => {
+    if ((count || 0) === 0 && activeTab.value === 'errors') {
+      activeTab.value = 'pending'
+    }
+  }
+)
 
 // Filtered file list based on active tab and search query
 const filteredFiles = computed(() => {
@@ -676,27 +801,35 @@ const visibleFiles = computed(() => {
 
 // File progress percentages
 const currentFilePercent = computed(() => {
-  if (!currentProgress.value || currentProgress.value.total_bytes === 0)
-    return 0
+  if (!currentProgress.value) return 0
+  if (currentProgress.value.status === 'completed') return 100
+  if (currentProgress.value.total_bytes <= 0) return 0
   return Math.min(
     100,
-    Math.round(
-      (currentProgress.value.bytes_copied / currentProgress.value.total_bytes) *
-        100
+    Math.max(
+      0,
+      Math.round(
+        (currentProgress.value.bytes_copied /
+          currentProgress.value.total_bytes) *
+          100
+      )
     )
   )
 })
 
 const overallBatchPercent = computed(() => {
-  if (!currentProgress.value || currentProgress.value.total_files === 0)
+  if (!currentProgress.value || currentProgress.value.total_files <= 0)
     return 0
   return Math.min(
     100,
-    Math.round(
-      ((currentProgress.value.current_file_index - 1) /
-        currentProgress.value.total_files) *
-        100 +
-        currentFilePercent.value / currentProgress.value.total_files
+    Math.max(
+      0,
+      Math.round(
+        ((currentProgress.value.current_file_index - 1) /
+          currentProgress.value.total_files) *
+          100 +
+          currentFilePercent.value / currentProgress.value.total_files
+      )
     )
   )
 })
@@ -707,15 +840,21 @@ function handleKeyDown(e: KeyboardEvent) {
     closeContextMenu()
     return
   }
+  if (e.ctrlKey || e.metaKey || e.altKey || e.repeat) {
+    return
+  }
   if (e.key.toLowerCase() === 's') {
-    const target = e.target as HTMLElement
+    const target = e.target as HTMLElement | null
     if (
       target &&
-      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      (target.tagName === 'INPUT' ||
+        target.tagName === 'TEXTAREA' ||
+        target.tagName === 'SELECT' ||
+        target.isContentEditable)
     ) {
       return
     }
-    if (isSyncing.value) {
+    if (isSyncing.value && !isCancellingSync.value) {
       e.preventDefault()
       skipCurrentFile()
     }
@@ -727,43 +866,74 @@ function handleGlobalContextMenu(e: MouseEvent) {
   e.preventDefault()
 }
 
+let isComponentUnmounted = false
+
 onMounted(async () => {
   window.addEventListener('contextmenu', handleGlobalContextMenu)
   window.addEventListener('click', closeContextMenu)
   window.addEventListener('scroll', closeContextMenu, true)
+  window.addEventListener('blur', closeContextMenu)
+  window.addEventListener('resize', closeContextMenu)
   window.addEventListener('keydown', handleKeyDown)
 
   // Listen to scan progress events from Rust
-  unlistenScan = await listen<ScanProgressPayload>('scan-progress', (event) => {
-    scanProgress.value = event.payload
-  })
+  const stopScanListener = await listen<ScanProgressPayload>(
+    'scan-progress',
+    (event) => {
+      if (isScanning.value) {
+        scanProgress.value = event.payload
+      }
+    }
+  )
+  if (isComponentUnmounted) {
+    stopScanListener()
+    return
+  }
+  unlistenScan = stopScanListener
 
   // Listen to real-time sync progress events from Rust
-  unlistenProgress = await listen<SyncProgressPayload>(
+  const stopProgressListener = await listen<SyncProgressPayload>(
     'sync-progress',
     (event) => {
       currentProgress.value = event.payload
 
       if (event.payload.status === 'copying') {
+        if (
+          event.payload.relative_path !== prevProgressPath ||
+          event.payload.bytes_copied < prevProgressBytes
+        ) {
+          currentFileBarKey.value++
+        }
+        prevProgressPath = event.payload.relative_path
+        prevProgressBytes = event.payload.bytes_copied
         if (!isCancellingSync.value) {
           isSyncing.value = true
         }
+        updateLiveSyncNotice(event.payload)
       } else if (event.payload.status === 'completed') {
         const f = findScannedFile(event.payload.relative_path)
         if (f) {
           transitionFileStatus(f, 'VERIFIED_IGNORED')
           scheduleFilesVersionBump()
         }
+        updateLiveSyncNotice(event.payload)
       } else if (event.payload.status === 'skipped') {
+        currentFileBarKey.value++
+        prevProgressBytes = 0
         const f = findScannedFile(event.payload.relative_path)
         if (f) {
           transitionFileStatus(f, 'SKIPPED')
-          if (!skipList.value.includes(event.payload.relative_path)) {
-            skipList.value.push(event.payload.relative_path)
+          const normalizedKey = normalizeSkipKey(event.payload.relative_path)
+          if (!skipListSet.value.has(normalizedKey)) {
+            skipList.value = [...skipList.value, normalizedKey].sort()
           }
           scheduleFilesVersionBump()
         }
+        updateLiveSyncNotice(event.payload)
       } else if (event.payload.status === 'error') {
+        currentFileBarKey.value++
+        prevProgressBytes = 0
+        batchErrorCount++
         const f = findScannedFile(event.payload.relative_path)
         if (f) {
           transitionFileStatus(f, 'ERROR', event.payload.error)
@@ -772,9 +942,11 @@ onMounted(async () => {
         if (event.payload.error) {
           syncError.value = event.payload.error
         }
+        updateLiveSyncNotice(event.payload)
       } else if (event.payload.status === 'aborted') {
         isSyncing.value = false
         isCancellingSync.value = false
+        resetCurrentFileBarTracking()
         flushFilesVersionBump()
         const abortErr = event.payload.error
         if (abortErr && !abortErr.toLowerCase().includes('stopped by user')) {
@@ -788,6 +960,7 @@ onMounted(async () => {
       } else if (event.payload.status === 'finished') {
         isSyncing.value = false
         isCancellingSync.value = false
+        resetCurrentFileBarTracking()
         flushFilesVersionBump()
         const errorCount = summary.value.error_count || 0
         if (errorCount > 0) {
@@ -801,11 +974,18 @@ onMounted(async () => {
     }
   )
 
+  if (isComponentUnmounted) {
+    stopProgressListener()
+    return
+  }
+  unlistenProgress = stopProgressListener
+
   await refreshDevices()
   await refreshSkipList()
 })
 
 onUnmounted(() => {
+  isComponentUnmounted = true
   if (versionBumpTimer !== null) {
     clearTimeout(versionBumpTimer)
     versionBumpTimer = null
@@ -817,6 +997,8 @@ onUnmounted(() => {
   window.removeEventListener('contextmenu', handleGlobalContextMenu)
   window.removeEventListener('click', closeContextMenu)
   window.removeEventListener('scroll', closeContextMenu, true)
+  window.removeEventListener('blur', closeContextMenu)
+  window.removeEventListener('resize', closeContextMenu)
   window.removeEventListener('keydown', handleKeyDown)
   if (unlistenProgress) {
     unlistenProgress()
@@ -873,7 +1055,7 @@ onUnmounted(() => {
         <button
           class="btn btn-secondary btn-icon"
           title="Refresh Connected Devices"
-          :disabled="isRefreshingDevices || isSyncing"
+          :disabled="isRefreshingDevices || isSyncing || isScanning"
           @click="refreshDevices">
           <svg
             :class="{ spin: isRefreshingDevices }"
@@ -956,6 +1138,7 @@ onUnmounted(() => {
             <button
               v-if="isScanning"
               class="btn btn-danger"
+              :disabled="isCancellingScan"
               title="Cancel the ongoing scan"
               @click="cancelScan">
               <svg
@@ -969,7 +1152,9 @@ onUnmounted(() => {
                 <line x1="15" y1="9" x2="9" y2="15"></line>
                 <line x1="9" y1="9" x2="15" y2="15"></line>
               </svg>
-              <span>Cancel Scan</span>
+              <span>{{
+                isCancellingScan ? 'Cancelling...' : 'Cancel Scan'
+              }}</span>
             </button>
 
             <!-- Sync Button -->
@@ -1067,9 +1252,10 @@ onUnmounted(() => {
             </div>
             <button
               class="btn btn-secondary btn-xs"
+              :disabled="isCancellingScan"
               title="Cancel Scan"
               @click="cancelScan">
-              Cancel
+              {{ isCancellingScan ? 'Cancelling...' : 'Cancel' }}
             </button>
           </div>
         </div>
@@ -1173,6 +1359,7 @@ onUnmounted(() => {
           </div>
           <div class="progress-track">
             <div
+              :key="currentFileBarKey"
               class="progress-fill current-file"
               :style="{ width: `${currentFilePercent}%` }"></div>
           </div>
@@ -1436,6 +1623,7 @@ onUnmounted(() => {
             <button
               v-if="skipList.length > 0"
               class="btn btn-secondary btn-sm"
+              :disabled="isSyncing || isScanning"
               @click="clearAllSkipList">
               Clear Entire Skip List
             </button>
@@ -1454,6 +1642,20 @@ onUnmounted(() => {
             <p>No files are currently blacklisted in the skip list.</p>
           </div>
 
+          <div v-else-if="filteredSkipList.length === 0" class="empty-state">
+            <svg
+              viewBox="0 0 24 24"
+              width="40"
+              height="40"
+              stroke="currentColor"
+              stroke-width="1.5"
+              fill="none">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <p>No skip list entries matched your filter criteria.</p>
+          </div>
+
           <div v-else class="table-container">
             <table class="data-table">
               <thead>
@@ -1464,7 +1666,7 @@ onUnmounted(() => {
                 </tr>
               </thead>
               <tbody>
-                <tr v-for="(path, idx) in skipList" :key="path">
+                <tr v-for="(path, idx) in filteredSkipList" :key="path">
                   <td class="col-idx">{{ idx + 1 }}</td>
                   <td class="col-path font-mono" :title="path">
                     <span class="col-text-truncate">{{ path }}</span>
@@ -1472,6 +1674,7 @@ onUnmounted(() => {
                   <td style="text-align: right">
                     <button
                       class="btn btn-secondary btn-xs"
+                      :disabled="isSyncing || isScanning"
                       title="Remove file from skip list"
                       @click="removeFromSkipList(path)">
                       Remove
@@ -1581,7 +1784,7 @@ onUnmounted(() => {
                   <div>{{ formatBytes(file.size) }}</div>
                   <div
                     v-if="
-                      file.existing_size !== undefined &&
+                      file.existing_size != null &&
                       file.status === 'MISMATCH'
                     "
                     class="existing-sub">
@@ -1646,7 +1849,7 @@ onUnmounted(() => {
         <div class="context-menu-divider"></div>
         <button
           class="context-menu-item"
-          :disabled="isSyncing"
+          :disabled="isSyncing || isScanning"
           @click="syncThisFile(contextMenuFile)">
           <svg
             viewBox="0 0 24 24"
@@ -1664,6 +1867,7 @@ onUnmounted(() => {
         </button>
         <button
           class="context-menu-item"
+          :disabled="isSyncing || isScanning"
           @click="toggleSkipForFile(contextMenuFile)">
           <svg
             viewBox="0 0 24 24"
@@ -1677,7 +1881,7 @@ onUnmounted(() => {
           </svg>
           <span>{{
             (
-              skipList.includes(contextMenuFile.relative_path) ||
+              isInSkipList(contextMenuFile.relative_path) ||
               contextMenuFile.status === 'SKIPPED'
             ) ?
               'Remove from skip list'

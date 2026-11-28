@@ -2,12 +2,13 @@ pub mod sync;
 pub mod wpd;
 
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::sync::{
     FileClassification, ScanProgressPayload, ScanResult, ScannedFile, SyncController,
+    SyncProgressPayload,
 };
 use crate::wpd::DeviceInfo;
 
@@ -15,12 +16,62 @@ use crate::wpd::DeviceInfo;
 pub struct AppState {
     /// Controller holding thread-safe flags for skipping or cancelling transfers.
     pub controller: SyncController,
+    /// Mutex serializing state transitions between scan and sync startup checks.
+    pub op_lock: Mutex<()>,
     /// Atomic flag indicating whether a synchronization batch is currently active.
     pub is_syncing: Arc<AtomicBool>,
     /// Atomic flag indicating whether an MTP device scan is currently in progress.
     pub is_scanning: Arc<AtomicBool>,
     /// Atomic flag to request cancellation of the current device scan.
     pub cancel_scan_flag: Arc<AtomicBool>,
+}
+
+/// RAII guard for background scan tasks ensuring `is_scanning` is always cleared.
+struct ScanTaskGuard {
+    is_scanning: Arc<AtomicBool>,
+}
+
+impl Drop for ScanTaskGuard {
+    fn drop(&mut self) {
+        self.is_scanning.store(false, Ordering::Release);
+    }
+}
+
+/// RAII guard for background sync tasks ensuring `is_syncing` is always cleared
+/// and an `aborted` event is emitted if the task exits abnormally (e.g. panic).
+struct SyncTaskGuard {
+    app_handle: AppHandle,
+    is_syncing: Arc<AtomicBool>,
+    total_files: usize,
+    finished: bool,
+}
+
+impl SyncTaskGuard {
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for SyncTaskGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = self.app_handle.emit(
+                "sync-progress",
+                SyncProgressPayload {
+                    current_file_index: 0,
+                    total_files: self.total_files,
+                    filename: String::new(),
+                    relative_path: String::new(),
+                    bytes_copied: 0,
+                    total_bytes: 0,
+                    status: "aborted".to_string(),
+                    speed_bytes_sec: 0.0,
+                    error: Some("Synchronization stopped due to an unexpected error.".to_string()),
+                },
+            );
+        }
+        self.is_syncing.store(false, Ordering::Release);
+    }
 }
 
 fn get_storage_dir(app: &AppHandle) -> PathBuf {
@@ -48,19 +99,38 @@ async fn scan_device(
     device_id: String,
     backup_dir: String,
 ) -> Result<ScanResult, String> {
-    if state.is_scanning.load(Ordering::Relaxed) {
-        return Err("A scan is already in progress".to_string());
+    if device_id.trim().is_empty() {
+        return Err("No device selected".to_string());
+    }
+    if backup_dir.trim().is_empty() {
+        return Err("Backup directory path cannot be empty".to_string());
     }
 
-    state.is_scanning.store(true, Ordering::Relaxed);
-    state.cancel_scan_flag.store(false, Ordering::Relaxed);
-    let is_scanning = state.is_scanning.clone();
+    {
+        let _guard = state
+            .op_lock
+            .lock()
+            .map_err(|_| "Internal state lock poisoned".to_string())?;
+        if state.is_scanning.load(Ordering::Acquire) {
+            return Err("A scan is already in progress".to_string());
+        }
+        if state.is_syncing.load(Ordering::Acquire) {
+            return Err("Cannot start a scan while synchronization is in progress".to_string());
+        }
+        state.is_scanning.store(true, Ordering::Release);
+        state.cancel_scan_flag.store(false, Ordering::Release);
+    }
+
+    let scan_guard = ScanTaskGuard {
+        is_scanning: state.is_scanning.clone(),
+    };
     let cancel_scan_flag = state.cancel_scan_flag.clone();
     let storage_dir = get_storage_dir(&app);
-    let backup_path = PathBuf::from(&backup_dir);
+    let backup_path = PathBuf::from(backup_dir.trim());
     let app_handle = app.clone();
 
     let res = tokio::task::spawn_blocking(move || {
+        let _scan_guard = scan_guard;
         let _com = wpd::ComGuard::new();
 
         let _ = app_handle.emit(
@@ -110,7 +180,9 @@ async fn scan_device(
                             folder_or_path, count
                         ),
                     };
-                    let pct = 10 + std::cmp::min(25, (count as f64 / 150.0).round() as u8);
+                    let pct = 10u8
+                        .saturating_add(std::cmp::min(25, (count as f64 / 150.0).round() as u8))
+                        .min(35);
                     let _ = app_handle.emit(
                         "scan-progress",
                         ScanProgressPayload {
@@ -145,7 +217,9 @@ async fn scan_device(
             sync::index_backup_directory(&backup_path, &cancel_scan_flag, |idx_count| {
                 if last_idx_emit.elapsed().as_millis() >= 60 {
                     last_idx_emit = std::time::Instant::now();
-                    let pct = 35 + std::cmp::min(28, (idx_count as f64 / 800.0).round() as u8);
+                    let pct = 35u8
+                        .saturating_add(std::cmp::min(28, (idx_count as f64 / 800.0).round() as u8))
+                        .min(63);
                     let _ = app_handle.emit(
                         "scan-progress",
                         ScanProgressPayload {
@@ -188,7 +262,8 @@ async fn scan_device(
                 if last_cls_emit.elapsed().as_millis() >= 60 || curr == tot {
                     last_cls_emit = std::time::Instant::now();
                     let pct = if tot > 0 {
-                        65 + ((curr as f64 / tot as f64) * 33.0).round() as u8
+                        65u8.saturating_add(((curr as f64 / tot as f64) * 33.0).round() as u8)
+                            .min(98)
                     } else {
                         98
                     };
@@ -221,8 +296,6 @@ async fn scan_device(
     })
     .await;
 
-    is_scanning.store(false, Ordering::Relaxed);
-
     match res {
         Ok(inner_res) => inner_res,
         Err(e) => Err(format!("Scan task failed: {}", e)),
@@ -238,30 +311,14 @@ async fn start_sync(
     backup_dir: String,
     files: Vec<ScannedFile>,
 ) -> Result<(), String> {
-    if state.is_syncing.load(Ordering::Relaxed) {
-        return Err("Sync is already running".to_string());
+    if device_id.trim().is_empty() {
+        return Err("No device selected".to_string());
+    }
+    if backup_dir.trim().is_empty() {
+        return Err("Backup directory path cannot be empty".to_string());
     }
 
-    state.is_syncing.store(true, Ordering::Relaxed);
-    state
-        .controller
-        .cancel_sync_flag
-        .store(false, Ordering::Relaxed);
-    state
-        .controller
-        .abort_or_skip_flag
-        .store(false, Ordering::Relaxed);
-
-    let is_syncing = state.is_syncing.clone();
-    let controller = SyncController {
-        abort_or_skip_flag: state.controller.abort_or_skip_flag.clone(),
-        cancel_sync_flag: state.controller.cancel_sync_flag.clone(),
-    };
-    let storage_dir = get_storage_dir(&app);
-    let backup_path = PathBuf::from(&backup_dir);
-    let app_handle = app.clone();
-
-    // Filter to files that actually need to be transferred (NEW, MISMATCH, or retry ERROR)
+    // Filter before acquiring the lock so an empty queue fails fast cleanly.
     let pending_files: Vec<ScannedFile> = files
         .into_iter()
         .filter(|f| {
@@ -272,13 +329,50 @@ async fn start_sync(
         .collect();
 
     if pending_files.is_empty() {
-        state.is_syncing.store(false, Ordering::Relaxed);
-        return Ok(());
+        return Err("No pending files to sync".to_string());
     }
 
+    {
+        let _guard = state
+            .op_lock
+            .lock()
+            .map_err(|_| "Internal state lock poisoned".to_string())?;
+        if state.is_syncing.load(Ordering::Acquire) {
+            return Err("Sync is already running".to_string());
+        }
+        if state.is_scanning.load(Ordering::Acquire) {
+            return Err("Cannot start synchronization while a scan is in progress".to_string());
+        }
+        state.is_syncing.store(true, Ordering::Release);
+        state
+            .controller
+            .cancel_sync_flag
+            .store(false, Ordering::Release);
+        state
+            .controller
+            .abort_or_skip_flag
+            .store(false, Ordering::Release);
+    }
+
+    let controller = SyncController {
+        abort_or_skip_flag: state.controller.abort_or_skip_flag.clone(),
+        cancel_sync_flag: state.controller.cancel_sync_flag.clone(),
+    };
+    let storage_dir = get_storage_dir(&app);
+    let backup_path = PathBuf::from(backup_dir.trim());
+    let app_handle = app.clone();
+    let total_files = pending_files.len();
+    let sync_guard = SyncTaskGuard {
+        app_handle: app.clone(),
+        is_syncing: state.is_syncing.clone(),
+        total_files,
+        finished: false,
+    };
+
     tokio::task::spawn_blocking(move || {
+        let mut sync_guard = sync_guard;
         let _com = wpd::ComGuard::new();
-        let _ = sync::execute_sync(
+        let result = sync::execute_sync(
             &device_id,
             &backup_path,
             &storage_dir,
@@ -288,7 +382,26 @@ async fn start_sync(
                 let _ = app_handle.emit("sync-progress", progress);
             },
         );
-        is_syncing.store(false, Ordering::Relaxed);
+        // If execute_sync returned Err (e.g. the initial device open failed before the
+        // main transfer loop, so no terminal event was emitted), emit an aborted event
+        // now so the frontend can reset its UI state correctly.
+        if let Err(err) = result {
+            let _ = app_handle.emit(
+                "sync-progress",
+                SyncProgressPayload {
+                    current_file_index: 0,
+                    total_files,
+                    filename: String::new(),
+                    relative_path: String::new(),
+                    bytes_copied: 0,
+                    total_bytes: 0,
+                    status: "aborted".to_string(),
+                    speed_bytes_sec: 0.0,
+                    error: Some(err),
+                },
+            );
+        }
+        sync_guard.mark_finished();
     });
 
     Ok(())
@@ -332,34 +445,21 @@ fn get_skip_list(app: AppHandle) -> Result<Vec<String>, String> {
 #[tauri::command]
 fn add_to_skip_list(app: AppHandle, relative_path: String) -> Result<Vec<String>, String> {
     let storage_dir = get_storage_dir(&app);
-    let mut set = sync::load_skip_list(&storage_dir);
-    let norm = sync::normalize_rel_path(&relative_path);
-    set.insert(norm);
-    sync::save_skip_list(&storage_dir, &set)?;
-    let mut list: Vec<String> = set.into_iter().collect();
-    list.sort();
-    Ok(list)
+    sync::add_skip_entry(&storage_dir, &relative_path)
 }
 
 /// Removes a specific relative path from the blacklist/skip list.
 #[tauri::command]
 fn remove_from_skip_list(app: AppHandle, relative_path: String) -> Result<Vec<String>, String> {
     let storage_dir = get_storage_dir(&app);
-    let mut set = sync::load_skip_list(&storage_dir);
-    let norm = sync::normalize_rel_path(&relative_path);
-    set.remove(&norm);
-    sync::save_skip_list(&storage_dir, &set)?;
-    let mut list: Vec<String> = set.into_iter().collect();
-    list.sort();
-    Ok(list)
+    sync::remove_skip_entry(&storage_dir, &relative_path)
 }
 
 /// Clears all entries from the blacklist/skip list.
 #[tauri::command]
 fn clear_skip_list(app: AppHandle) -> Result<Vec<String>, String> {
     let storage_dir = get_storage_dir(&app);
-    sync::save_skip_list(&storage_dir, &std::collections::HashSet::new())?;
-    Ok(Vec::new())
+    sync::clear_skip_entries(&storage_dir)
 }
 
 /// Signals the active scan task to immediately cancel.
@@ -374,6 +474,7 @@ fn cancel_scan(state: State<'_, AppState>) -> Result<(), String> {
 pub fn run() {
     let app_state = AppState {
         controller: SyncController::new(),
+        op_lock: Mutex::new(()),
         is_syncing: Arc::new(AtomicBool::new(false)),
         is_scanning: Arc::new(AtomicBool::new(false)),
         cancel_scan_flag: Arc::new(AtomicBool::new(false)),

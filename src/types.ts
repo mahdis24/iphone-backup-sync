@@ -15,7 +15,7 @@ export interface ScannedFile {
   size: number;
   status: FileClassification;
   target_relative_path: string;
-  existing_size?: number;
+  existing_size?: number | null;
   error?: string;
 }
 
@@ -41,6 +41,8 @@ export interface ScanResult {
   files: ScannedFile[];
   summary: ScanSummary;
   skip_list: string[];
+  /** Paths of incomplete transfers cleaned up on startup (crash recovery); will be re-synced. */
+  recovered_files: string[];
 }
 
 export interface SyncProgressPayload {
