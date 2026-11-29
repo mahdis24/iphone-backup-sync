@@ -1174,7 +1174,7 @@
           </div>
 
           <!-- Windows SmartScreen Guidance Card -->
-          <div class="info-card">
+          <div class="info-card" id="smartscreen-verify">
             <div class="info-card-header">
               <svg
                 class="info-icon"
@@ -1204,12 +1204,171 @@
                 </li>
               </ol>
             </div>
+
+            <!-- Download Integrity Verification -->
+            <div class="verify-download-box">
+              <a
+                href="https://github.com/mahdis24/iphone-backup-sync/releases/latest"
+                class="verify-release-link"
+                id="verify-release-link"
+                target="_blank"
+                rel="noopener noreferrer">
+                <svg
+                  width="16"
+                  height="16"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
+                  <path d="m9 12 2 2 4-4"></path>
+                </svg>
+                <span id="verify-release-label">
+                  Verify this download (SHA-256 on GitHub Releases)
+                </span>
+              </a>
+
+              <details class="verify-details">
+                <summary class="verify-summary">
+                  Verify SHA-256 locally with PowerShell
+                </summary>
+                <div class="verify-details-body">
+                  <div class="verify-hash-row" id="verify-hash-row" hidden>
+                    <div class="verify-field-label">
+                      Expected SHA-256 (<span id="verify-asset-name">installer</span>):
+                    </div>
+                    <div class="verify-code-row">
+                      <code class="verify-hash-code" id="verify-sha256-code"></code>
+                      <span class="copy-container">
+                        <button
+                          type="button"
+                          class="copy-button"
+                          command="--copy"
+                          commandfor="verify-sha256-code"
+                          aria-label="Copy expected SHA-256 hash">
+                          <svg
+                            class="icon icon-copy"
+                            width="15"
+                            height="15"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true">
+                            <rect
+                              x="9"
+                              y="9"
+                              width="13"
+                              height="13"
+                              rx="2"
+                              ry="2"></rect>
+                            <path
+                              d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                          </svg>
+                          <svg
+                            class="icon icon-check"
+                            width="15"
+                            height="15"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            stroke-width="2"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            aria-hidden="true">
+                            <polyline points="20 6 9 17 4 12"></polyline>
+                          </svg>
+                        </button>
+                        <span class="tip" role="status"></span>
+                      </span>
+                    </div>
+                  </div>
+
+                  <p class="verify-hash-fallback" id="verify-hash-fallback">
+                    Compare the output below against the SHA-256 digest shown on
+                    the
+                    <a
+                      href="https://github.com/mahdis24/iphone-backup-sync/releases/latest"
+                      id="verify-fallback-release-link"
+                      target="_blank"
+                      rel="noopener noreferrer">
+                      GitHub Release page</a>.
+                  </p>
+
+                  <div class="verify-field-label">
+                    Run in Windows PowerShell:
+                  </div>
+                  <div class="verify-code-row">
+                    <pre
+                      class="verify-command-pre"
+                      role="region"
+                      aria-label="PowerShell SHA-256 verification command"
+                      tabindex="0"><code id="verify-ps-command">Get-FileHash "$HOME\Downloads\iPhone-Backup-Sync*.exe" -Algorithm SHA256</code></pre>
+                    <span class="copy-container">
+                      <button
+                        type="button"
+                        class="copy-button"
+                        command="--copy"
+                        commandfor="verify-ps-command"
+                        aria-label="Copy PowerShell verification command">
+                        <svg
+                          class="icon icon-copy"
+                          width="15"
+                          height="15"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true">
+                          <rect
+                            x="9"
+                            y="9"
+                            width="13"
+                            height="13"
+                            rx="2"
+                            ry="2"></rect>
+                          <path
+                            d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                        </svg>
+                        <svg
+                          class="icon icon-check"
+                          width="15"
+                          height="15"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true">
+                          <polyline points="20 6 9 17 4 12"></polyline>
+                        </svg>
+                      </button>
+                      <span class="tip" role="status"></span>
+                    </span>
+                  </div>
+                </div>
+              </details>
+            </div>
+
             <p class="info-subtext">
               <strong>Why does this appear?</strong> Extended Validation (EV)
               code-signing certificates require costly commercial subscriptions
               ($400-$700/year). As an independent open-source project, all
-              binaries are built transparently via GitHub Actions from auditable
-              source code.
+              binaries are built transparently via
+              <a
+                href="https://github.com/mahdis24/iphone-backup-sync/actions/workflows/release.yml"
+                target="_blank"
+                rel="noopener noreferrer">
+                GitHub Actions</a>
+              from auditable source code.
             </p>
           </div>
         </div>
@@ -1325,6 +1484,8 @@ bun run tauri build
               <span>Supports Windows 10 &amp; 11 (64-bit)</span>
               <span class="meta-dot">•</span>
               <span>Distributed under MIT License</span>
+              <span class="meta-dot">•</span>
+              <a href="#smartscreen-verify">Verify Download (SHA-256)</a>
               <span class="meta-dot">•</span>
               <a
                 href="https://github.com/mahdis24/iphone-backup-sync/issues"

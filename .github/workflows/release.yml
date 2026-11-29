@@ -11,6 +11,8 @@ jobs:
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
 
     steps:
       - name: Checkout repository
@@ -34,6 +36,7 @@ jobs:
         run: bun install
 
       - name: Build and Publish Tauri Release
+        id: tauri_release
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -43,3 +46,56 @@ jobs:
           releaseBody: 'See [CHANGELOG.md](https://github.com/mahdis24/iphone-backup-sync/blob/main/CHANGELOG.md) for details.'
           releaseDraft: false
           prerelease: false
+
+      - name: Generate and Upload SHA256SUMS.txt
+        id: checksums
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+          ARTIFACT_PATHS: ${{ steps.tauri_release.outputs.artifactPaths }}
+        run: |
+          $artifacts = @()
+          if ($env:ARTIFACT_PATHS) {
+            $artifacts = $env:ARTIFACT_PATHS | ConvertFrom-Json
+          }
+          if (-not $artifacts -or $artifacts.Count -eq 0) {
+            $artifacts = Get-ChildItem -Path "src-tauri/target/release/bundle" -Recurse -File -Include *.exe,*.msi |
+              Select-Object -ExpandProperty FullName
+          }
+
+          $existingArtifacts = @()
+          $lines = foreach ($path in $artifacts) {
+            if (Test-Path -LiteralPath $path) {
+              $existingArtifacts += $path
+              $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+              $name = [System.IO.Path]::GetFileName($path)
+              "$hash  $name"
+            }
+          }
+
+          if (-not $lines -or $lines.Count -eq 0) {
+            throw "No release artifacts found to hash."
+          }
+
+          $sumsPath = Join-Path $PWD "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText(
+            $sumsPath,
+            ($lines -join "`n") + "`n",
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+          gh release upload "$env:TAG_NAME" SHA256SUMS.txt --clobber
+
+          $subjectLines = @($existingArtifacts) + @("SHA256SUMS.txt")
+          $outputPayload = "subject_paths<<__SUBJECT_PATHS_EOF__`n" + ($subjectLines -join "`n") + "`n__SUBJECT_PATHS_EOF__`n"
+          [System.IO.File]::AppendAllText(
+            $env:GITHUB_OUTPUT,
+            $outputPayload,
+            [System.Text.UTF8Encoding]::new($false)
+          )
+
+      - name: Generate Build Provenance Attestations
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ steps.checksums.outputs.subject_paths }}

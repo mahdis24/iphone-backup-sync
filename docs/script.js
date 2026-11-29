@@ -107,6 +107,50 @@
   const footerDownloadBtn = document.getElementById('footer-download-btn')
   const releaseMetaText = document.getElementById('release-meta-text')
   const footerReleaseMeta = document.getElementById('footer-release-meta')
+  const verifyReleaseLink = document.getElementById('verify-release-link')
+  const verifyReleaseLabel = document.getElementById('verify-release-label')
+  const verifyFallbackReleaseLink = document.getElementById(
+    'verify-fallback-release-link'
+  )
+  const verifyHashRow = document.getElementById('verify-hash-row')
+  const verifyHashFallback = document.getElementById('verify-hash-fallback')
+  const verifyAssetName = document.getElementById('verify-asset-name')
+  const verifySha256Code = document.getElementById('verify-sha256-code')
+  const verifyPsCommand = document.getElementById('verify-ps-command')
+
+  function isTrustedReleaseUrl(rawUrl, allowObjectHost = false) {
+    if (typeof rawUrl !== 'string') return false
+    try {
+      const parsed = new URL(rawUrl)
+      if (parsed.protocol !== 'https:') return false
+      if (parsed.hostname === 'github.com') {
+        const prefix = `/${REPO_OWNER}/${REPO_NAME}/releases`
+        return (
+          parsed.pathname === prefix ||
+          parsed.pathname.startsWith(`${prefix}/`)
+        )
+      }
+      return allowObjectHost && parsed.hostname === 'objects.githubusercontent.com'
+    } catch {
+      return false
+    }
+  }
+
+  function extractValidSha256(digest) {
+    if (typeof digest !== 'string') return null
+    const match = digest.trim().match(/^sha256:([a-f0-9]{64})$/i)
+    return match ? match[1].toLowerCase() : null
+  }
+
+  function sanitizeInstallerFilename(name) {
+    if (typeof name !== 'string') return null
+    const trimmed = name.trim()
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(trimmed)) return null
+    if (trimmed.includes('..')) return null
+    const lower = trimmed.toLowerCase()
+    if (!lower.endsWith('.exe') && !lower.endsWith('.msi')) return null
+    return trimmed
+  }
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return ''
@@ -124,11 +168,15 @@
       if (!response.ok) return
 
       const data = await response.json()
-      const tagName = data.tag_name || 'Latest'
-      const assets = data.assets || []
+      const rawTag = typeof data.tag_name === 'string' ? data.tag_name.trim() : ''
+      const tagName = /^v?[A-Za-z0-9._-]{1,32}$/.test(rawTag)
+        ? rawTag
+        : 'Latest'
+      const assets = Array.isArray(data.assets) ? data.assets : []
 
       // Find Windows installer asset (.exe or .msi)
-      let windowsAsset = assets.find((asset) => {
+      const windowsAsset = assets.find((asset) => {
+        if (!asset || typeof asset.name !== 'string') return false
         const name = asset.name.toLowerCase()
         return name.endsWith('.exe') || name.endsWith('.msi')
       })
@@ -139,12 +187,48 @@
         metaLabel = `${tagName} • ${formatBytes(windowsAsset.size)}`
       }
 
-      if (windowsAsset && windowsAsset.browser_download_url) {
+      if (
+        windowsAsset &&
+        isTrustedReleaseUrl(windowsAsset.browser_download_url, true)
+      ) {
         const downloadUrl = windowsAsset.browser_download_url
         if (primaryDownloadBtn) primaryDownloadBtn.href = downloadUrl
         if (footerDownloadBtn) footerDownloadBtn.href = downloadUrl
         const mobileDlBtn = document.querySelector('.mobile-download-btn')
         if (mobileDlBtn) mobileDlBtn.href = downloadUrl
+      }
+
+      if (isTrustedReleaseUrl(data.html_url)) {
+        if (verifyReleaseLink) verifyReleaseLink.href = data.html_url
+        if (verifyFallbackReleaseLink) {
+          verifyFallbackReleaseLink.href = data.html_url
+        }
+      }
+
+      if (verifyReleaseLabel) {
+        verifyReleaseLabel.textContent =
+          tagName !== 'Latest'
+            ? `Verify ${tagName} download on GitHub Releases`
+            : 'Verify this download (SHA-256 on GitHub Releases)'
+      }
+
+      const safeAssetName = windowsAsset
+        ? sanitizeInstallerFilename(windowsAsset.name)
+        : null
+      if (safeAssetName) {
+        if (verifyAssetName) verifyAssetName.textContent = safeAssetName
+        if (verifyPsCommand) {
+          verifyPsCommand.textContent = `Get-FileHash "$HOME\\Downloads\\${safeAssetName}" -Algorithm SHA256`
+        }
+      }
+
+      const sha256 = windowsAsset
+        ? extractValidSha256(windowsAsset.digest)
+        : null
+      if (sha256 && verifySha256Code && verifyHashRow) {
+        verifySha256Code.textContent = sha256
+        verifyHashRow.hidden = false
+        if (verifyHashFallback) verifyHashFallback.hidden = true
       }
 
       if (releaseMetaText) releaseMetaText.textContent = metaLabel

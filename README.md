@@ -66,6 +66,20 @@ To run the application:
 1. Click **More info** on the SmartScreen dialog.
 2. Click **Run anyway**.
 
+### Verify Your Download (SHA-256)
+
+Before running the installer, you can verify its integrity against the SHA-256 fingerprint published on the [GitHub Releases](https://github.com/mahdis24/iphone-backup-sync/releases/latest) page (or `SHA256SUMS.txt` on newer releases):
+
+```powershell
+Get-FileHash "$HOME\Downloads\<installer-filename>.exe" -Algorithm SHA256
+```
+
+Compare the resulting hash with the `sha256` digest listed next to the `.exe` asset on GitHub Releases (or in `SHA256SUMS.txt`). For releases with GitHub build provenance attestations, you can also verify build origin with the GitHub CLI:
+
+```powershell
+gh attestation verify "$HOME\Downloads\<installer-filename>.exe" --owner mahdis24
+```
+
 **Security & Open-Source Assurance:**
 
 - The complete source code is publicly accessible and auditable in this repository.
