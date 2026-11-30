@@ -416,7 +416,7 @@
         </div>
 
         <!-- App Preview / Demo -->
-        <div id="demo_video" class="preview-video-wrapper">
+        <div class="preview-video-wrapper">
           <video
             id="demo-video"
             src="demos/IBS_Demo.mp4"
@@ -1238,10 +1238,14 @@
                 <div class="verify-details-body">
                   <div class="verify-hash-row" id="verify-hash-row" hidden>
                     <div class="verify-field-label">
-                      Expected SHA-256 (<span id="verify-asset-name">installer</span>):
+                      Expected SHA-256 (<span id="verify-asset-name"
+                        >installer</span
+                      >):
                     </div>
                     <div class="verify-code-row">
-                      <code class="verify-hash-code" id="verify-sha256-code"></code>
+                      <code
+                        id="verify-sha256-code"
+                        class="verify-hash-code"></code>
                       <span class="copy-container">
                         <button
                           type="button"
@@ -1297,7 +1301,8 @@
                       id="verify-fallback-release-link"
                       target="_blank"
                       rel="noopener noreferrer">
-                      GitHub Release page</a>.
+                      GitHub Release page </a
+                    >.
                   </p>
 
                   <div class="verify-field-label">
@@ -1367,7 +1372,8 @@
                 href="https://github.com/mahdis24/iphone-backup-sync/actions/workflows/release.yml"
                 target="_blank"
                 rel="noopener noreferrer">
-                GitHub Actions</a>
+                GitHub Actions</a
+              >
               from auditable source code.
             </p>
           </div>
