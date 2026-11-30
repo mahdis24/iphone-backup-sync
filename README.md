@@ -46,7 +46,9 @@
 
 ## Preview
 
-![iPhone Backup Sync Dashboard](docs/screenshots/preview.png)
+[![iPhone Backup Sync Dashboard](docs/screenshots/preview.png)](docs/demos/IBS_Demo.mp4)
+
+> **Demo Video:** [Watch `IBS_Demo.mp4`](docs/demos/IBS_Demo.mp4) or view the interactive player on the [official website](https://mahdis24.tech/iphone-backup-sync/).
 
 ---
 
