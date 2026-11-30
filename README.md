@@ -46,9 +46,9 @@
 
 ## Preview
 
-[![iPhone Backup Sync Dashboard](docs/screenshots/preview.png)](docs/demos/IBS_Demo.mp4)
+[![iPhone Backup Sync Dashboard](docs/screenshots/preview.png)](https://mahdis24.tech/iphone-backup-sync/demos/IBS_Demo.mp4)
 
-> **Demo Video:** [Watch `IBS_Demo.mp4`](docs/demos/IBS_Demo.mp4) or view the interactive player on the [official website](https://mahdis24.tech/iphone-backup-sync/).
+> **Demo Video:** [Watch `IBS_Demo.mp4`](https://mahdis24.tech/iphone-backup-sync/demos/IBS_Demo.mp4) or view the interactive player on the [official website](https://mahdis24.tech/iphone-backup-sync/#demo_video).
 
 ---
 
@@ -241,14 +241,14 @@ Compiled binaries and NSIS installer (`.exe`) are output to:
 
 ## Shortcuts & Controls
 
-| Control / Action         | Trigger                                | Purpose                                                                          |
-| :----------------------- | :------------------------------------- | :------------------------------------------------------------------------------- |
-| **Row Context Menu**     | Right-click table row                  | Open actions menu ("Sync this file", "Skip file")                                |
-| **Close Context Menu**   | <kbd>Esc</kbd> / Click outside         | Dismiss the active context menu                                                  |
+| Control / Action         | Trigger                                | Purpose                                                                                                  |
+| :----------------------- | :------------------------------------- | :------------------------------------------------------------------------------------------------------- |
+| **Row Context Menu**     | Right-click table row                  | Open actions menu ("Sync this file", "Skip file")                                                        |
+| **Close Context Menu**   | <kbd>Esc</kbd> / Click outside         | Dismiss the active context menu                                                                          |
 | **Skip Current File**    | <kbd>S</kbd> / **Skip Current** button | Abort in-flight file, delete `.part` fragment, and add to skip list (ignores modifier combos and inputs) |
-| **Stop Synchronization** | **Stop Sync** button                   | Terminate batch transfer immediately and safely purge partial files              |
-| **Cancel Scan**          | **Cancel Scan** button                 | Abort ongoing device scan and indexing without freezing                          |
-| **Category Filters**     | Click metric cards / tabs              | Filter table by status (`All Pending`, `New`, `Mismatch`, `Failed`, `Skip List`) |
+| **Stop Synchronization** | **Stop Sync** button                   | Terminate batch transfer immediately and safely purge partial files                                      |
+| **Cancel Scan**          | **Cancel Scan** button                 | Abort ongoing device scan and indexing without freezing                                                  |
+| **Category Filters**     | Click metric cards / tabs              | Filter table by status (`All Pending`, `New`, `Mismatch`, `Failed`, `Skip List`)                         |
 
 ---
 
