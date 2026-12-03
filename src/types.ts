@@ -1,11 +1,22 @@
 export type FileClassification = 'NEW' | 'MISMATCH' | 'VERIFIED_IGNORED' | 'SKIPPED' | 'ERROR';
 
+export type DeviceCategory =
+  | 'iphone'
+  | 'apple_device'
+  | 'portable_device'
+  | 'mass_storage';
+
 export interface DeviceInfo {
   id: string;
   name: string;
   manufacturer: string;
   description: string;
+  model: string;
+  protocol: string;
+  device_type?: number | null;
+  category: DeviceCategory;
   is_iphone: boolean;
+  is_mass_storage: boolean;
 }
 
 export interface ScannedFile {

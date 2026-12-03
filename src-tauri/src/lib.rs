@@ -83,7 +83,8 @@ fn get_storage_dir(app: &AppHandle) -> PathBuf {
     dir
 }
 
-/// Enumerates connected Windows Portable Devices (WPD) and returns metadata for any connected iPhone.
+/// Enumerates connected Windows Portable Devices (WPD), classifies each device,
+/// and prioritizes Apple / iPhone devices ahead of external storage volumes.
 #[tauri::command]
 async fn get_devices() -> Result<Vec<DeviceInfo>, String> {
     tokio::task::spawn_blocking(wpd::get_connected_devices)
@@ -137,7 +138,7 @@ async fn scan_device(
             "scan-progress",
             ScanProgressPayload {
                 stage: "connecting".to_string(),
-                message: "Opening session with iPhone...".to_string(),
+                message: "Opening session with device...".to_string(),
                 current: 0,
                 total: 0,
                 percent: 5,
@@ -154,7 +155,7 @@ async fn scan_device(
             "scan-progress",
             ScanProgressPayload {
                 stage: "enumerating".to_string(),
-                message: "Scanning iPhone media storage...".to_string(),
+                message: "Scanning device media storage...".to_string(),
                 current: 0,
                 total: 0,
                 percent: 10,
@@ -174,7 +175,7 @@ async fn scan_device(
                 if last_emit.elapsed().as_millis() >= 60 || count % 20 == 0 {
                     last_emit = std::time::Instant::now();
                     let msg = match maybe_file {
-                        Some(_) => format!("Scanning iPhone media... ({} files found)", count),
+                        Some(_) => format!("Scanning device media... ({} files found)", count),
                         None => format!(
                             "Scanning folder: {} ({} files found)",
                             folder_or_path, count
@@ -245,7 +246,7 @@ async fn scan_device(
             "scan-progress",
             ScanProgressPayload {
                 stage: "classifying".to_string(),
-                message: format!("Comparing {} iPhone files with backup...", total_iphone),
+                message: format!("Comparing {} device files with backup...", total_iphone),
                 current: 0,
                 total: total_iphone,
                 percent: 65,

@@ -48,7 +48,24 @@ watch(backupPath, (val) => {
 
 const devices = ref<DeviceInfo[]>([])
 const selectedDevice = ref<DeviceInfo | null>(null)
+const hasManualDeviceSelection = ref(false)
 const isRefreshingDevices = ref(false)
+
+const appleDevices = computed(() =>
+  devices.value.filter(
+    (d) => d.category === 'iphone' || d.category === 'apple_device'
+  )
+)
+const otherPortableDevices = computed(() =>
+  devices.value.filter((d) => d.category === 'portable_device')
+)
+const massStorageDevices = computed(() =>
+  devices.value.filter((d) => d.category === 'mass_storage')
+)
+const noIphonePlaceholderLabel = computed(() => {
+  const count = devices.value.length
+  return `No iPhone detected (${count} other ${count === 1 ? 'device' : 'devices'})`
+})
 
 // Scan & File state
 const isScanning = ref(false)
@@ -206,6 +223,79 @@ const contextMenuFile = ref<ScannedFile | null>(null)
 let unlistenProgress: UnlistenFn | null = null
 let unlistenScan: UnlistenFn | null = null
 
+function formatDeviceOptionLabel(dev: DeviceInfo): string {
+  const nameLower = dev.name.toLowerCase()
+  if (dev.category === 'iphone') {
+    if (dev.model && !nameLower.includes(dev.model.toLowerCase())) {
+      return `${dev.name} (${dev.model})`
+    }
+    return nameLower.includes('iphone') ? dev.name : `${dev.name} (iPhone)`
+  }
+  if (dev.category === 'apple_device') {
+    if (dev.model && !nameLower.includes(dev.model.toLowerCase())) {
+      return `${dev.name} (${dev.model})`
+    }
+    return (
+      nameLower.includes('apple') ||
+      nameLower.includes('ipad') ||
+      nameLower.includes('ipod')
+    ) ?
+      dev.name
+    : `${dev.name} (Apple Device)`
+  }
+  if (dev.category === 'mass_storage') {
+    return `${dev.name} (Storage Drive)`
+  }
+  const protoTag = dev.protocol ? dev.protocol.split(':')[0].trim() : ''
+  if (protoTag && !nameLower.includes(protoTag.toLowerCase())) {
+    return `${dev.name} (${protoTag})`
+  }
+  return `${dev.name} (Portable Device)`
+}
+
+function setSelectedDevice(nextDevice: DeviceInfo | null, manual: boolean) {
+  const prevId = selectedDevice.value?.id ?? null
+  const nextId = nextDevice?.id ?? null
+
+  selectedDevice.value = nextDevice
+  hasManualDeviceSelection.value = manual && nextDevice !== null
+
+  if (prevId !== nextId) {
+    // Clear previous device scan results so stale object IDs cannot be synced
+    // against a newly selected device.
+    scannedFiles.value = []
+    scannedFileIndexByPath = new Map()
+    scannedFileIndexByLowerPath = new Map()
+    lastScannedBackupDir.value = null
+    summary.value = {
+      total_iphone_files: 0,
+      total_backup_files: 0,
+      new_count: 0,
+      mismatch_count: 0,
+      verified_ignored_count: 0,
+      skipped_count: 0,
+      error_count: 0
+    }
+    currentProgress.value = null
+    syncError.value = null
+    syncNotice.value =
+      manual && nextDevice && prevId !== null ?
+        `Switched source device to "${nextDevice.name}". Run a scan to inspect its files.`
+      : null
+    activeTab.value = 'pending'
+    resetTableScroll()
+    flushFilesVersionBump()
+  }
+}
+
+function handleDeviceChange(event: Event) {
+  if (isRefreshingDevices.value || isSyncing.value || isScanning.value) return
+  const selectEl = event.target as HTMLSelectElement | null
+  const nextId = selectEl?.value ?? ''
+  const nextDev = devices.value.find((d) => d.id === nextId) ?? null
+  setSelectedDevice(nextDev, nextDev !== null)
+}
+
 // Load connected devices
 async function refreshDevices() {
   if (isRefreshingDevices.value || isSyncing.value || isScanning.value) return
@@ -214,17 +304,30 @@ async function refreshDevices() {
     const list = await invoke<DeviceInfo[]>('get_devices')
     devices.value = list
 
-    // Prefer iPhone if found
-    const iphone = list.find((d) => d.is_iphone)
-    if (iphone) {
-      selectedDevice.value = iphone
-    } else if (list.length > 0) {
-      selectedDevice.value = list[0]
+    const prevId = selectedDevice.value?.id ?? null
+    const stillConnected =
+      prevId ? (list.find((d) => d.id === prevId) ?? null) : null
+    const preferredApple =
+      list.find((d) => d.is_iphone) ??
+      list.find((d) => d.category === 'apple_device') ??
+      null
+
+    if (hasManualDeviceSelection.value && stillConnected) {
+      setSelectedDevice(stillConnected, true)
+    } else if (preferredApple) {
+      setSelectedDevice(preferredApple, false)
+    } else if (stillConnected && !stillConnected.is_mass_storage) {
+      setSelectedDevice(stillConnected, false)
     } else {
-      selectedDevice.value = null
+      // Never auto-select external HDDs / mass storage drives when no iPhone is found.
+      setSelectedDevice(null, false)
     }
   } catch (err: unknown) {
     console.error('Failed to get devices:', err)
+    syncError.value = getErrorMessage(
+      err,
+      'Failed to enumerate connected devices'
+    )
   } finally {
     isRefreshingDevices.value = false
   }
@@ -350,21 +453,41 @@ async function clearAllSkipList() {
 }
 
 // Computed titles for scanning
+const isSelectedAppleDevice = computed(
+  () =>
+    selectedDevice.value !== null &&
+    (selectedDevice.value.is_iphone ||
+      selectedDevice.value.category === 'apple_device')
+)
+
+const scanButtonLabel = computed(() => {
+  if (isScanning.value) {
+    return scanProgress.value && scanProgress.value.current > 0 ?
+        `Scanning (${scanProgress.value.current.toLocaleString()})...`
+      : 'Scanning...'
+  }
+  if (selectedDevice.value && !isSelectedAppleDevice.value) {
+    return 'Scan Device'
+  }
+  return 'Scan iPhone'
+})
+
 const scanPhaseTitle = computed(() => {
-  if (!scanProgress.value) return 'Connecting to iPhone'
+  const targetLabel = isSelectedAppleDevice.value ? 'iPhone' : 'Device'
+  if (!scanProgress.value) return `Connecting to ${targetLabel}`
   switch (scanProgress.value.stage) {
     case 'connecting':
-      return 'Opening iPhone Session'
+      return `Opening ${targetLabel} Session`
     case 'enumerating':
-      return 'Scanning iPhone Media Storage'
+      return `Scanning ${targetLabel} Media Storage`
     case 'indexing':
       return 'Indexing Local Backup Directory'
     case 'classifying':
-      return 'Comparing iPhone Files with Backup'
+      return `Comparing ${targetLabel} Files with Backup`
     case 'completed':
       return 'Scan Complete'
     default:
-      return 'Scanning iPhone'
+      return `Scanning ${targetLabel}`
   }
 })
 
@@ -392,7 +515,19 @@ const scanBadgeText = computed(() => {
 async function scanDevice() {
   if (isScanning.value || isSyncing.value) return
   if (!selectedDevice.value) {
-    alert('Please connect your iPhone and click Refresh Devices first.')
+    alert(
+      devices.value.length > 0 ?
+        'No iPhone was detected automatically. Connect and unlock your iPhone and click Refresh, or select a source device from the top bar first.'
+      : 'Please connect your iPhone and click Refresh Devices first.'
+    )
+    return
+  }
+  if (
+    selectedDevice.value.is_mass_storage &&
+    !confirm(
+      `"${selectedDevice.value.name}" was detected as a storage drive rather than an iPhone.\n\nAre you sure you want to scan this drive as the source device?`
+    )
+  ) {
     return
   }
   const trimmedBackupDir = backupPath.value.trim()
@@ -405,7 +540,7 @@ async function scanDevice() {
   isCancellingScan.value = false
   scanProgress.value = {
     stage: 'connecting',
-    message: 'Opening session with iPhone...',
+    message: `Opening session with ${selectedDevice.value.name}...`,
     current: 0,
     total: 0,
     percent: 5
@@ -1032,32 +1167,86 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- Device Connection Badge -->
+      <!-- Device Connection & Source Selector -->
       <div class="device-panel">
         <div
+          v-if="devices.length === 0"
           class="device-badge"
           :class="{
-            connected: selectedDevice,
             searching: isRefreshingDevices
           }">
-          <span class="status-indicator"></span>
-          <span v-if="selectedDevice" class="device-name">
-            {{ selectedDevice.name }}
-          </span>
-          <span v-else-if="isRefreshingDevices" class="device-name">
-            Scanning for iPhone...
+          <span class="status-indicator" aria-hidden="true"></span>
+          <span v-if="isRefreshingDevices" class="device-name">
+            Scanning for devices...
           </span>
           <span v-else class="device-name not-connected">
             No Device Detected
           </span>
         </div>
 
+        <div
+          v-else
+          class="device-selector-group"
+          :class="{
+            connected: selectedDevice && isSelectedAppleDevice,
+            warning: selectedDevice && !isSelectedAppleDevice,
+            searching: isRefreshingDevices
+          }">
+          <span class="status-indicator" aria-hidden="true"></span>
+          <label for="source-device-select" class="device-select-label">
+            Source
+          </label>
+          <select
+            id="source-device-select"
+            name="sourceDevice"
+            class="device-select"
+            :value="selectedDevice?.id ?? ''"
+            :disabled="isRefreshingDevices || isSyncing || isScanning"
+            @change="handleDeviceChange">
+            <option v-if="!selectedDevice" value="" disabled>
+              {{ noIphonePlaceholderLabel }}
+            </option>
+            <optgroup
+              v-if="appleDevices.length > 0"
+              label="iPhone &amp; Apple Devices">
+              <option
+                v-for="dev in appleDevices"
+                :key="dev.id"
+                :value="dev.id">
+                {{ formatDeviceOptionLabel(dev) }}
+              </option>
+            </optgroup>
+            <optgroup
+              v-if="otherPortableDevices.length > 0"
+              label="Other Portable Devices (MTP / PTP)">
+              <option
+                v-for="dev in otherPortableDevices"
+                :key="dev.id"
+                :value="dev.id">
+                {{ formatDeviceOptionLabel(dev) }}
+              </option>
+            </optgroup>
+            <optgroup
+              v-if="massStorageDevices.length > 0"
+              label="External Drives / Storage Volumes">
+              <option
+                v-for="dev in massStorageDevices"
+                :key="dev.id"
+                :value="dev.id">
+                {{ formatDeviceOptionLabel(dev) }}
+              </option>
+            </optgroup>
+          </select>
+        </div>
+
         <button
+          type="button"
           class="btn btn-secondary btn-icon"
           title="Refresh Connected Devices"
           :disabled="isRefreshingDevices || isSyncing || isScanning"
           @click="refreshDevices">
           <svg
+            aria-hidden="true"
             :class="{ spin: isRefreshingDevices }"
             viewBox="0 0 24 24"
             width="16"
@@ -1110,11 +1299,13 @@ onUnmounted(() => {
           <div class="actions-group">
             <!-- Scan Button -->
             <button
+              type="button"
               class="btn btn-primary"
               :disabled="!selectedDevice || isScanning || isSyncing"
               @click="scanDevice">
               <svg
                 v-if="!isScanning"
+                aria-hidden="true"
                 viewBox="0 0 24 24"
                 width="16"
                 height="16"
@@ -1125,13 +1316,7 @@ onUnmounted(() => {
                 <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
               </svg>
               <span v-else class="spinner-small"></span>
-              <span>{{
-                isScanning ?
-                  scanProgress && scanProgress.current > 0 ?
-                    `Scanning (${scanProgress.current.toLocaleString()})...`
-                  : 'Scanning...'
-                : 'Scan iPhone'
-              }}</span>
+              <span>{{ scanButtonLabel }}</span>
             </button>
 
             <!-- Cancel Scan Button -->
@@ -1287,8 +1472,33 @@ onUnmounted(() => {
       </section>
 
       <!-- Feedback Banners -->
-      <div v-if="syncError" class="alert alert-error">
+      <div
+        v-if="selectedDevice && selectedDevice.is_mass_storage"
+        role="status"
+        class="alert alert-warning">
         <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          width="18"
+          height="18"
+          stroke="currentColor"
+          stroke-width="2"
+          fill="none">
+          <path
+            d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+          <line x1="12" y1="9" x2="12" y2="13"></line>
+          <line x1="12" y1="17" x2="12.01" y2="17"></line>
+        </svg>
+        <span>
+          <strong>{{ selectedDevice.name }}</strong> is detected as a storage
+          drive, not an iPhone. Choose your iPhone in the Source selector above
+          unless you intentionally want to scan this drive.
+        </span>
+      </div>
+
+      <div v-if="syncError" role="alert" class="alert alert-error">
+        <svg
+          aria-hidden="true"
           viewBox="0 0 24 24"
           width="18"
           height="18"
@@ -1302,8 +1512,13 @@ onUnmounted(() => {
         <span>{{ syncError }}</span>
       </div>
 
-      <div v-if="syncNotice" class="alert alert-info">
+      <div
+        v-if="syncNotice"
+        role="status"
+        aria-live="polite"
+        class="alert alert-info">
         <svg
+          aria-hidden="true"
           viewBox="0 0 24 24"
           width="18"
           height="18"
@@ -1704,11 +1919,32 @@ onUnmounted(() => {
               <line x1="12" y1="18" x2="12" y2="18.01"></line>
             </svg>
             <h3>
-              {{ selectedDevice ? 'Ready to Scan' : 'No Device Detected' }}
+              {{
+                selectedDevice ? 'Ready to Scan'
+                : devices.length > 0 ? 'No iPhone Detected'
+                : 'No Device Detected'
+              }}
             </h3>
-            <p v-if="selectedDevice">
-              Click <strong>Scan iPhone</strong> above to inspect and classify
-              media.
+            <p v-if="selectedDevice && selectedDevice.is_mass_storage">
+              <strong>{{ selectedDevice.name }}</strong> is a storage drive.
+              Select your iPhone in the <strong>Source</strong> menu above, or
+              click <strong>{{ scanButtonLabel }}</strong> to inspect this
+              drive.
+            </p>
+            <p v-else-if="selectedDevice && !isSelectedAppleDevice">
+              Selected device: <strong>{{ selectedDevice.name }}</strong>. Click
+              <strong>{{ scanButtonLabel }}</strong> above to inspect media.
+            </p>
+            <p v-else-if="selectedDevice">
+              Click <strong>{{ scanButtonLabel }}</strong> above to inspect and
+              classify media.
+            </p>
+            <p v-else-if="devices.length > 0">
+              Found {{ devices.length }} other WPD
+              {{ devices.length === 1 ? 'device' : 'devices' }} (such as
+              external drives), which were not auto-selected. Connect and unlock
+              your iPhone and click <strong>Refresh</strong>, or choose a device
+              manually from the <strong>Source</strong> menu above.
             </p>
             <p v-else>
               Connect your iPhone via USB and unlock it. If not detected, ensure
@@ -1959,12 +2195,14 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   gap: 10px;
+  min-width: 0;
 }
 
 .device-badge {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 36px;
   padding: 6px 14px;
   border-radius: 20px;
   background: #1e2230;
@@ -1972,21 +2210,170 @@ onUnmounted(() => {
   font-size: 0.85rem;
 }
 
+.device-selector-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 36px;
+  padding: 4px 8px 4px 12px;
+  border-radius: 20px;
+  background: #1e2230;
+  border: 1px solid #2d3448;
+  font-size: 0.85rem;
+  min-width: 0;
+}
+
 .status-indicator {
   width: 8px;
   height: 8px;
   border-radius: 50%;
+  flex-shrink: 0;
   background-color: #64748b;
 }
 
-.device-badge.connected .status-indicator {
+.device-badge.connected .status-indicator,
+.device-selector-group.connected .status-indicator {
   background-color: #10b981;
   box-shadow: 0 0 8px #10b981;
 }
 
-.device-badge.searching .status-indicator {
+.device-selector-group.warning .status-indicator {
+  background-color: #f59e0b;
+  box-shadow: 0 0 8px rgba(245, 158, 11, 0.7);
+}
+
+.device-badge.searching .status-indicator,
+.device-selector-group.searching .status-indicator {
   background-color: #f59e0b;
   animation: pulse-dot 1.2s infinite ease-in-out;
+}
+
+.device-select-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #94a3b8;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.device-select {
+  color-scheme: dark;
+  background-color: #161922;
+  color: #f1f5f9;
+  border: 1px solid #2d3448;
+  border-radius: 12px;
+  padding: 4px 10px;
+  font-family: inherit;
+  font-size: 0.84rem;
+  font-weight: 500;
+  width: clamp(180px, 22vw, 260px);
+  min-height: 28px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+  transition:
+    border-color 0.15s ease,
+    background-color 0.15s ease;
+}
+
+.device-select:hover:not(:disabled) {
+  background-color: #232838;
+  border-color: #3b82f6;
+}
+
+.device-select:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
+}
+
+.device-select:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.device-select optgroup {
+  background-color: #161922;
+  color: #94a3b8;
+  font-weight: 600;
+}
+
+.device-select option {
+  background-color: #191c26;
+  color: #f1f5f9;
+  padding: 6px 10px;
+}
+
+@supports (appearance: base-select) {
+  .device-select,
+  .device-select::picker(select) {
+    appearance: base-select;
+  }
+
+  .device-select {
+    display: inline-flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .device-select::picker-icon {
+    color: #94a3b8;
+    transition: transform 0.15s ease;
+  }
+
+  .device-select:open::picker-icon {
+    transform: rotate(180deg);
+  }
+
+  .device-select::picker(select) {
+    background-color: #191c26;
+    color: #f1f5f9;
+    border: 1px solid #333a4f;
+    border-radius: 10px;
+    padding: 6px;
+    margin-top: 6px;
+    min-width: max(260px, anchor-size(width));
+    max-width: 420px;
+    box-shadow:
+      0 12px 28px rgba(0, 0, 0, 0.55),
+      0 2px 8px rgba(0, 0, 0, 0.35);
+  }
+
+  .device-select optgroup {
+    background: transparent;
+    color: #94a3b8;
+    font-size: 0.72rem;
+    font-weight: 700;
+    padding: 6px 8px 2px 8px;
+  }
+
+  .device-select option {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    color: #e2e8f0;
+    cursor: pointer;
+  }
+
+  .device-select option:hover {
+    background-color: #232838;
+  }
+
+  .device-select option:checked {
+    background-color: #1d4ed8;
+    color: #ffffff;
+    font-weight: 600;
+  }
+
+  .device-select option::checkmark {
+    color: #93c5fd;
+  }
 }
 
 .device-name {
@@ -2172,6 +2559,12 @@ onUnmounted(() => {
   background: rgba(59, 130, 246, 0.15);
   border: 1px solid rgba(59, 130, 246, 0.3);
   color: #93c5fd;
+}
+
+.alert-warning {
+  background: rgba(245, 158, 11, 0.14);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: #fcd34d;
 }
 
 /* Progress Card */
