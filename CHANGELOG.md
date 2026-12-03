@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.7] - 2026-12-03
+
+### Fixed
+
+- **iPhone Device Identification & Mass-Storage Exclusion (`wpd.rs`, `App.vue`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Classified Windows Portable Devices into `iphone`, `apple_device`, `portable_device`, and `mass_storage` categories using PnP identifiers (`vid_05ac`, `usbstor`, `storage#volume`, `#disk&`, `wpdbusenumroot`, `swd#wpdbusenum#_??_`) and WPD device properties (`WPD_DEVICE_MODEL`, `WPD_DEVICE_MANUFACTURER`, `WPD_DEVICE_PROTOCOL`, `WPD_DEVICE_TYPE`).
+  - Prevented external HDDs and USB storage volumes (including drives labeled `"iPhone Backup"` or unnamed drives) from being misclassified as an iPhone or auto-selected as the default source device.
+  - Sorted enumerated devices so iPhones and Apple devices are prioritized ahead of other portable devices and mass-storage drives.
+
+### Added
+
+- **Manual Source Device Selector (`App.vue`, `types.ts`)**:
+  - Added a grouped **Source** device selector in the top bar (`iPhone & Apple Devices`, `Other Portable Devices (MTP / PTP)`, and `External Drives / Storage Volumes`) so users can explicitly choose the source device when multiple portable devices are connected.
+  - Cleared prior scan state when switching source devices, and added a warning banner plus confirmation prompt if a mass-storage drive is manually selected.
+
 ## [0.4.6] - 2026-11-29
 
 ### Fixed

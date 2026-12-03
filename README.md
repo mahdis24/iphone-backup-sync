@@ -106,6 +106,7 @@ Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG 
 
 ## Core Features
 
+- **Smart Device Detection & Source Selector:** Automatically identifies connected iPhones via Apple USB Vendor ID (`VID_05AC`) and WPD/MTP device properties (`WPD_DEVICE_MODEL`, `WPD_DEVICE_MANUFACTURER`, `WPD_DEVICE_TYPE`, `WPD_DEVICE_PROTOCOL`), prioritizes iPhones ahead of external storage drives, never auto-selects USB mass-storage volumes, and provides a grouped **Source** selector in the top bar when multiple devices are connected.
 - **Direct WPD & MTP Streaming:** Directly interfaces with the Windows Portable Devices COM subsystem (`IPortableDeviceManager`, `IPortableDevice`, `IPortableDeviceContent`, `IStream`) and compatible with `ifuse` / `libimobiledevice` architectures, eliminating Explorer shell crashes.
 - **Session Lifecycle & Concurrency Safety:** Scoped `WpdDeviceGuard`, `ComGuard` (`S_OK`-scoped `CoUninitialize`), `ScanTaskGuard`, and `SyncTaskGuard` RAII designs paired with `op_lock` ensure `device.Close()` and atomic state flags are always cleaned up, preventing concurrent scan/sync races or locked MTP sessions.
 - **Multi-Stage Real-Time Scan Progress:** Transparent progress visualization displaying exact stages (`connecting`, `enumerating`, `indexing`, `classifying`), live file counters, and bounded percentage completion.
