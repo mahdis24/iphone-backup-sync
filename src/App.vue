@@ -7,6 +7,7 @@ import {
   onMounted,
   onUnmounted
 } from 'vue'
+import { getVersion } from '@tauri-apps/api/app'
 import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
@@ -20,7 +21,8 @@ import type {
   SyncProgressPayload
 } from './types'
 
-// App state & persistence
+// App metadata & state persistence
+const appVersion = ref<string>('')
 const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
 function loadSavedBackupPath(): string | null {
   try {
@@ -1115,6 +1117,12 @@ onMounted(async () => {
   }
   unlistenProgress = stopProgressListener
 
+  try {
+    appVersion.value = await getVersion()
+  } catch (err: unknown) {
+    console.warn('Failed to load app version:', err)
+  }
+
   await refreshDevices()
   await refreshSkipList()
 })
@@ -1162,7 +1170,15 @@ onUnmounted(() => {
           </svg>
         </div>
         <div>
-          <h1 class="brand-title">iPhone Backup Sync</h1>
+          <div class="brand-title-row">
+            <h1 class="brand-title">iPhone Backup Sync</h1>
+            <span
+              v-if="appVersion"
+              class="version-badge"
+              :title="`Version ${appVersion}`">
+              v{{ appVersion }}
+            </span>
+          </div>
           <p class="brand-sub">WPD / MTP Direct Media Synchronizer</p>
         </div>
       </div>
@@ -2177,12 +2193,33 @@ onUnmounted(() => {
   box-shadow: 0 4px 12px rgba(59, 130, 246, 0.3);
 }
 
+.brand-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .brand-title {
   margin: 0;
   font-size: 1.15rem;
   font-weight: 700;
   letter-spacing: -0.02em;
   color: #f8fafc;
+}
+
+.version-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 9999px;
+  background: #1e2230;
+  border: 1px solid #2d3448;
+  color: #94a3b8;
+  font-size: 0.7rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  letter-spacing: 0.01em;
 }
 
 .brand-sub {
