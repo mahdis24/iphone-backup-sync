@@ -1,0 +1,651 @@
+import { computed, ref, shallowRef, watch, type Ref } from 'vue'
+import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
+import { open } from '@tauri-apps/plugin-dialog'
+import type {
+  DeviceInfo,
+  FileClassification,
+  ScanProgressPayload,
+  ScanResult,
+  ScanSummary,
+  ScannedFile,
+  SyncProgressPayload
+} from '../types'
+import { getErrorMessage, normalizeSkipKey } from '../utils/format'
+
+const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
+
+function loadSavedBackupPath(): string | null {
+  try {
+    const val =
+      typeof window !== 'undefined' ?
+        localStorage.getItem(STORAGE_KEY_BACKUP_PATH)
+      : null
+    return val && val.trim() ? val.trim() : null
+  } catch {
+    return null
+  }
+}
+
+function createEmptySummary(): ScanSummary {
+  return {
+    total_iphone_files: 0,
+    total_backup_files: 0,
+    new_count: 0,
+    mismatch_count: 0,
+    verified_ignored_count: 0,
+    skipped_count: 0,
+    error_count: 0
+  }
+}
+
+export interface UseBackupSyncOptions {
+  selectedDevice: Ref<DeviceInfo | null>
+  deviceCount: Ref<number>
+  isSelectedAppleDevice: Ref<boolean>
+  onResetView: () => void
+  onSyncListFromScan: (skipList: string[]) => void
+  onAppendSkipEntry: (relativePath: string) => void
+}
+
+/**
+ * Coordinates backup directory persistence, device scanning, file indexing,
+ * synchronization lifecycle, and real-time Tauri IPC progress events.
+ */
+export function useBackupSync(options: UseBackupSyncOptions) {
+  const backupPath = ref<string>(loadSavedBackupPath() || 'C:\\iPhoneBackup')
+  const lastScannedBackupDir = ref<string | null>(null)
+
+  watch(backupPath, (val) => {
+    try {
+      if (typeof window !== 'undefined' && val) {
+        localStorage.setItem(STORAGE_KEY_BACKUP_PATH, val)
+      }
+    } catch {
+      // Ignore storage errors in restricted webview contexts
+    }
+  })
+
+  // Scan & file table state
+  const isScanning = ref(false)
+  const isCancellingScan = ref(false)
+  const scanProgress = ref<ScanProgressPayload | null>(null)
+  const scannedFiles = shallowRef<ScannedFile[]>([])
+  const filesVersion = ref(0)
+  const summary = ref<ScanSummary>(createEmptySummary())
+
+  let versionBumpTimer: ReturnType<typeof setTimeout> | null = null
+  let scannedFileIndexByPath = new Map<string, number>()
+  let scannedFileIndexByLowerPath = new Map<string, number>()
+
+  // Sync state
+  const isSyncing = ref(false)
+  const isCancellingSync = ref(false)
+  const currentProgress = ref<SyncProgressPayload | null>(null)
+  const currentFileBarKey = ref(0)
+  const syncError = ref<string | null>(null)
+  const syncNotice = ref<string | null>(null)
+
+  let prevProgressPath = ''
+  let prevProgressBytes = 0
+  let batchErrorCount = 0
+
+  const isBusy = computed(() => isScanning.value || isSyncing.value)
+
+  function scheduleFilesVersionBump() {
+    if (versionBumpTimer !== null) return
+    versionBumpTimer = setTimeout(() => {
+      versionBumpTimer = null
+      filesVersion.value++
+    }, 200)
+  }
+
+  function flushFilesVersionBump() {
+    if (versionBumpTimer !== null) {
+      clearTimeout(versionBumpTimer)
+      versionBumpTimer = null
+    }
+    filesVersion.value++
+  }
+
+  function flushPendingVersionBump() {
+    if (versionBumpTimer !== null) {
+      flushFilesVersionBump()
+    }
+  }
+
+  function rebuildScannedFileIndex(files: ScannedFile[]) {
+    const exact = new Map<string, number>()
+    const lower = new Map<string, number>()
+    for (let i = 0; i < files.length; i++) {
+      exact.set(files[i].relative_path, i)
+      const lowerKey = normalizeSkipKey(files[i].relative_path)
+      if (!lower.has(lowerKey)) {
+        lower.set(lowerKey, i)
+      }
+    }
+    scannedFileIndexByPath = exact
+    scannedFileIndexByLowerPath = lower
+  }
+
+  function findScannedFile(relativePath: string): ScannedFile | undefined {
+    let idx = scannedFileIndexByPath.get(relativePath)
+    if (idx === undefined) {
+      idx = scannedFileIndexByLowerPath.get(normalizeSkipKey(relativePath))
+    }
+    return idx !== undefined ? scannedFiles.value[idx] : undefined
+  }
+
+  function transitionFileStatus(
+    file: ScannedFile,
+    nextStatus: FileClassification,
+    errorMsg?: string
+  ) {
+    const prevStatus = file.status
+    if (prevStatus !== nextStatus) {
+      if (prevStatus === 'NEW') {
+        summary.value.new_count = Math.max(0, summary.value.new_count - 1)
+      } else if (prevStatus === 'MISMATCH') {
+        summary.value.mismatch_count = Math.max(
+          0,
+          summary.value.mismatch_count - 1
+        )
+      } else if (prevStatus === 'VERIFIED_IGNORED') {
+        summary.value.verified_ignored_count = Math.max(
+          0,
+          summary.value.verified_ignored_count - 1
+        )
+      } else if (prevStatus === 'SKIPPED') {
+        summary.value.skipped_count = Math.max(
+          0,
+          summary.value.skipped_count - 1
+        )
+      } else if (prevStatus === 'ERROR') {
+        summary.value.error_count = Math.max(
+          0,
+          (summary.value.error_count || 0) - 1
+        )
+      }
+
+      if (nextStatus === 'NEW') {
+        summary.value.new_count += 1
+      } else if (nextStatus === 'MISMATCH') {
+        summary.value.mismatch_count += 1
+      } else if (nextStatus === 'VERIFIED_IGNORED') {
+        summary.value.verified_ignored_count += 1
+      } else if (nextStatus === 'SKIPPED') {
+        summary.value.skipped_count += 1
+      } else if (nextStatus === 'ERROR') {
+        summary.value.error_count = (summary.value.error_count || 0) + 1
+      }
+
+      file.status = nextStatus
+    }
+
+    if (nextStatus === 'VERIFIED_IGNORED') {
+      file.existing_size = file.size
+      file.error = undefined
+    } else if (nextStatus === 'ERROR') {
+      file.error = errorMsg
+    } else {
+      file.error = undefined
+    }
+  }
+
+  function updateSummaryCounts() {
+    let news = 0
+    let mismatches = 0
+    let verified = 0
+    let skipped = 0
+    let errors = 0
+    for (const f of scannedFiles.value) {
+      if (f.status === 'NEW') news++
+      else if (f.status === 'MISMATCH') mismatches++
+      else if (f.status === 'VERIFIED_IGNORED') verified++
+      else if (f.status === 'SKIPPED') skipped++
+      else if (f.status === 'ERROR') errors++
+    }
+    summary.value.new_count = news
+    summary.value.mismatch_count = mismatches
+    summary.value.verified_ignored_count = verified
+    summary.value.skipped_count = skipped
+    summary.value.error_count = errors
+  }
+
+  function restoreAllSkippedInFiles(
+    computeStatus: (file: ScannedFile) => FileClassification
+  ) {
+    // Replace the array instead of mutating elements in-place: scannedFiles is a
+    // shallowRef, so only the array reference is tracked.
+    scannedFiles.value = scannedFiles.value.map((f) => {
+      if (f.status !== 'SKIPPED') return f
+      return { ...f, status: computeStatus(f) }
+    })
+    rebuildScannedFileIndex(scannedFiles.value)
+    updateSummaryCounts()
+  }
+
+  function resetCurrentFileBarTracking() {
+    currentFileBarKey.value++
+    prevProgressPath = ''
+    prevProgressBytes = 0
+  }
+
+  function updateLiveSyncNotice(payload: SyncProgressPayload) {
+    if (isCancellingSync.value || payload.total_files <= 0) return
+    const base = `Syncing ${payload.current_file_index.toLocaleString()} / ${payload.total_files.toLocaleString()} files...`
+    syncNotice.value =
+      batchErrorCount > 0 ?
+        `${base} (${batchErrorCount.toLocaleString()} failed)`
+      : base
+  }
+
+  function resetForDeviceChange(
+    nextDevice: DeviceInfo | null,
+    prevId: string | null,
+    manual: boolean
+  ) {
+    // Clear previous device scan results so stale object IDs cannot be synced
+    // against a newly selected device.
+    scannedFiles.value = []
+    scannedFileIndexByPath = new Map()
+    scannedFileIndexByLowerPath = new Map()
+    lastScannedBackupDir.value = null
+    summary.value = createEmptySummary()
+    currentProgress.value = null
+    syncError.value = null
+    syncNotice.value =
+      manual && nextDevice && prevId !== null ?
+        `Switched source device to "${nextDevice.name}". Run a scan to inspect its files.`
+      : null
+    options.onResetView()
+    flushFilesVersionBump()
+  }
+
+  async function browseBackupDir() {
+    try {
+      const selected = await open({
+        directory: true,
+        multiple: false,
+        defaultPath: backupPath.value,
+        title: 'Select Local iPhone Backup Directory'
+      })
+      if (selected && typeof selected === 'string') {
+        backupPath.value = selected
+      }
+    } catch (err: unknown) {
+      console.error('Directory browse failed:', err)
+    }
+  }
+
+  async function scanDevice() {
+    if (isScanning.value || isSyncing.value) return
+    const device = options.selectedDevice.value
+    if (!device) {
+      alert(
+        options.deviceCount.value > 0 ?
+          'No iPhone was detected automatically. Connect and unlock your iPhone and click Refresh, or select a source device from the top bar first.'
+        : 'Please connect your iPhone and click Refresh Devices first.'
+      )
+      return
+    }
+    if (
+      device.is_mass_storage &&
+      !confirm(
+        `"${device.name}" was detected as a storage drive rather than an iPhone.\n\nAre you sure you want to scan this drive as the source device?`
+      )
+    ) {
+      return
+    }
+    const trimmedBackupDir = backupPath.value.trim()
+    if (!trimmedBackupDir) {
+      alert('Please specify a backup directory.')
+      return
+    }
+
+    isScanning.value = true
+    isCancellingScan.value = false
+    scanProgress.value = {
+      stage: 'connecting',
+      message: `Opening session with ${device.name}...`,
+      current: 0,
+      total: 0,
+      percent: 5
+    }
+    syncNotice.value = null
+    syncError.value = null
+
+    try {
+      const result = await invoke<ScanResult>('scan_device', {
+        deviceId: device.id,
+        backupDir: trimmedBackupDir
+      })
+      scannedFiles.value = result.files
+      lastScannedBackupDir.value = trimmedBackupDir
+      rebuildScannedFileIndex(result.files)
+      options.onResetView()
+      flushFilesVersionBump()
+      summary.value = {
+        ...result.summary,
+        error_count: 0
+      }
+      options.onSyncListFromScan(result.skip_list)
+      if (result.recovered_files && result.recovered_files.length > 0) {
+        const count = result.recovered_files.length
+        syncNotice.value = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced. Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+      } else {
+        syncNotice.value = `Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+      }
+    } catch (err: unknown) {
+      const msg = getErrorMessage(err, 'Scan failed')
+      if (msg.toLowerCase().includes('cancel')) {
+        syncNotice.value = 'Scan cancelled by user.'
+      } else {
+        syncError.value = msg
+      }
+    } finally {
+      isScanning.value = false
+      isCancellingScan.value = false
+      scanProgress.value = null
+    }
+  }
+
+  async function cancelScan() {
+    if (!isScanning.value || isCancellingScan.value) return
+    isCancellingScan.value = true
+    try {
+      await invoke('cancel_scan')
+      syncNotice.value = 'Cancelling scan...'
+    } catch (err: unknown) {
+      console.error('Failed to cancel scan:', err)
+      isCancellingScan.value = false
+    }
+  }
+
+  function validateSyncPreconditions(confirmChangedDirMessage: string): {
+    device: DeviceInfo
+    backupDir: string
+  } | null {
+    const device = options.selectedDevice.value
+    if (!device) {
+      alert('No device selected')
+      return null
+    }
+    const trimmedBackupDir = backupPath.value.trim()
+    if (!trimmedBackupDir) {
+      alert('Please specify a backup directory.')
+      return null
+    }
+    if (
+      lastScannedBackupDir.value !== null &&
+      trimmedBackupDir !== lastScannedBackupDir.value &&
+      !confirm(confirmChangedDirMessage)
+    ) {
+      return null
+    }
+    return { device, backupDir: trimmedBackupDir }
+  }
+
+  async function dispatchSync(
+    device: DeviceInfo,
+    trimmedBackupDir: string,
+    files: ScannedFile[],
+    initialNotice: string,
+    fallbackError: string
+  ) {
+    isSyncing.value = true
+    isCancellingSync.value = false
+    currentProgress.value = null
+    batchErrorCount = 0
+    resetCurrentFileBarTracking()
+    syncError.value = null
+    syncNotice.value = initialNotice
+
+    try {
+      await invoke('start_sync', {
+        deviceId: device.id,
+        backupDir: trimmedBackupDir,
+        files
+      })
+    } catch (err: unknown) {
+      syncError.value = getErrorMessage(err, fallbackError)
+      isSyncing.value = false
+      isCancellingSync.value = false
+      syncNotice.value = null
+    }
+  }
+
+  async function startSync() {
+    if (isSyncing.value || isScanning.value) return
+    const validated = validateSyncPreconditions(
+      'The backup directory changed since the last scan. Please re-scan to avoid skipping or misclassifying files.\n\nContinue syncing anyway?'
+    )
+    if (!validated) return
+
+    const pending = scannedFiles.value.filter(
+      (f) =>
+        f.status === 'NEW' || f.status === 'MISMATCH' || f.status === 'ERROR'
+    )
+    if (pending.length === 0) {
+      alert(
+        'No pending files to sync! All files are already backed up or skipped.'
+      )
+      return
+    }
+
+    await dispatchSync(
+      validated.device,
+      validated.backupDir,
+      pending,
+      `Starting sync of ${pending.length} files...`,
+      'Sync failed to start'
+    )
+  }
+
+  async function syncThisFile(file: ScannedFile) {
+    if (isSyncing.value) {
+      alert(
+        'A synchronization is currently active. Please wait or stop the current sync first.'
+      )
+      return
+    }
+    if (isScanning.value) {
+      alert('A scan is currently in progress. Please wait for it to finish.')
+      return
+    }
+    const validated = validateSyncPreconditions(
+      'The backup directory changed since the last scan. Re-scanning is recommended first.\n\nContinue syncing this file anyway?'
+    )
+    if (!validated) return
+
+    const singleFile: ScannedFile = {
+      ...file,
+      status:
+        file.status === 'VERIFIED_IGNORED' || file.status === 'SKIPPED' ?
+          'NEW'
+        : file.status
+    }
+
+    await dispatchSync(
+      validated.device,
+      validated.backupDir,
+      [singleFile],
+      `Syncing "${file.filename}"...`,
+      'Failed to start file sync'
+    )
+  }
+
+  async function skipCurrentFile() {
+    if (!isSyncing.value) return
+    try {
+      await invoke('skip_current_file')
+      syncNotice.value = 'Skipping current file...'
+    } catch (err: unknown) {
+      console.error('Failed to skip current file:', err)
+    }
+  }
+
+  async function cancelSync() {
+    if (!isSyncing.value || isCancellingSync.value) return
+    isCancellingSync.value = true
+    syncNotice.value = 'Stopping synchronization...'
+    try {
+      await invoke('cancel_sync')
+    } catch (err: unknown) {
+      console.error('Failed to cancel sync:', err)
+      isCancellingSync.value = false
+      isSyncing.value = false
+    }
+  }
+
+  let unlistenProgress: UnlistenFn | null = null
+  let unlistenScan: UnlistenFn | null = null
+  let isDisposed = false
+
+  async function initListeners() {
+    const stopScanListener = await listen<ScanProgressPayload>(
+      'scan-progress',
+      (event) => {
+        if (isScanning.value) {
+          scanProgress.value = event.payload
+        }
+      }
+    )
+    if (isDisposed) {
+      stopScanListener()
+      return
+    }
+    unlistenScan = stopScanListener
+
+    const stopProgressListener = await listen<SyncProgressPayload>(
+      'sync-progress',
+      (event) => {
+        currentProgress.value = event.payload
+
+        if (event.payload.status === 'copying') {
+          if (
+            event.payload.relative_path !== prevProgressPath ||
+            event.payload.bytes_copied < prevProgressBytes
+          ) {
+            currentFileBarKey.value++
+          }
+          prevProgressPath = event.payload.relative_path
+          prevProgressBytes = event.payload.bytes_copied
+          if (!isCancellingSync.value) {
+            isSyncing.value = true
+          }
+          updateLiveSyncNotice(event.payload)
+        } else if (event.payload.status === 'completed') {
+          const f = findScannedFile(event.payload.relative_path)
+          if (f) {
+            transitionFileStatus(f, 'VERIFIED_IGNORED')
+            scheduleFilesVersionBump()
+          }
+          updateLiveSyncNotice(event.payload)
+        } else if (event.payload.status === 'skipped') {
+          currentFileBarKey.value++
+          prevProgressBytes = 0
+          const f = findScannedFile(event.payload.relative_path)
+          if (f) {
+            transitionFileStatus(f, 'SKIPPED')
+            options.onAppendSkipEntry(event.payload.relative_path)
+            scheduleFilesVersionBump()
+          }
+          updateLiveSyncNotice(event.payload)
+        } else if (event.payload.status === 'error') {
+          currentFileBarKey.value++
+          prevProgressBytes = 0
+          batchErrorCount++
+          const f = findScannedFile(event.payload.relative_path)
+          if (f) {
+            transitionFileStatus(f, 'ERROR', event.payload.error)
+            scheduleFilesVersionBump()
+          }
+          if (event.payload.error) {
+            syncError.value = event.payload.error
+          }
+          updateLiveSyncNotice(event.payload)
+        } else if (event.payload.status === 'aborted') {
+          isSyncing.value = false
+          isCancellingSync.value = false
+          resetCurrentFileBarTracking()
+          flushFilesVersionBump()
+          const abortErr = event.payload.error
+          if (abortErr && !abortErr.toLowerCase().includes('stopped by user')) {
+            syncError.value = abortErr
+            syncNotice.value =
+              'Synchronization aborted due to an error. Incomplete files were removed.'
+          } else {
+            syncNotice.value =
+              'Sync stopped by user. Incomplete files were removed.'
+          }
+        } else if (event.payload.status === 'finished') {
+          isSyncing.value = false
+          isCancellingSync.value = false
+          resetCurrentFileBarTracking()
+          flushFilesVersionBump()
+          const errorCount = summary.value.error_count || 0
+          if (errorCount > 0) {
+            syncNotice.value = `Synchronization finished with ${errorCount} error(s). Right-click failed files to retry or skip.`
+          } else {
+            syncNotice.value =
+              'Synchronization complete! All files backed up successfully.'
+            syncError.value = null
+          }
+        }
+      }
+    )
+
+    if (isDisposed) {
+      stopProgressListener()
+      return
+    }
+    unlistenProgress = stopProgressListener
+  }
+
+  function cleanupListeners() {
+    isDisposed = true
+    if (versionBumpTimer !== null) {
+      clearTimeout(versionBumpTimer)
+      versionBumpTimer = null
+    }
+    if (unlistenProgress) {
+      unlistenProgress()
+    }
+    if (unlistenScan) {
+      unlistenScan()
+    }
+  }
+
+  return {
+    backupPath,
+    isScanning,
+    isCancellingScan,
+    scanProgress,
+    scannedFiles,
+    filesVersion,
+    summary,
+    isSyncing,
+    isCancellingSync,
+    currentProgress,
+    currentFileBarKey,
+    syncError,
+    syncNotice,
+    isBusy,
+    findScannedFile,
+    transitionFileStatus,
+    restoreAllSkippedInFiles,
+    flushFilesVersionBump,
+    flushPendingVersionBump,
+    resetForDeviceChange,
+    browseBackupDir,
+    scanDevice,
+    cancelScan,
+    startSync,
+    syncThisFile,
+    skipCurrentFile,
+    cancelSync,
+    initListeners,
+    cleanupListeners
+  }
+}

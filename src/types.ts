@@ -1,5 +1,7 @@
 export type FileClassification = 'NEW' | 'MISMATCH' | 'VERIFIED_IGNORED' | 'SKIPPED' | 'ERROR';
 
+export type TabType = 'pending' | 'new' | 'mismatch' | 'errors' | 'skiplist' | 'all';
+
 export type DeviceCategory =
   | 'iphone'
   | 'apple_device'
