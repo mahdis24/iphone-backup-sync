@@ -141,14 +141,19 @@ Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG 
 ```
 iphone-backup-sync/
 ├── src/                          # Vue 3 + TypeScript Frontend
-│   ├── App.vue                   # Dashboard, real-time monitors, and file tables
+│   ├── components/               # Modular UI components (header, controls, progress, tables, context menu)
+│   ├── composables/              # Reactive state & IPC composables (useDevices, useSkipList, useBackupSync)
+│   ├── utils/                    # Formatting and error-message helpers
+│   ├── App.vue                   # Root dashboard orchestrator
 │   ├── types.ts                  # Serde-synchronized TypeScript data contracts
-│   ├── style.css                 # Dark-mode styling, responsive metrics, custom scrollbars
+│   ├── style.css                 # Shared dark-mode styling, buttons, tables, custom scrollbars
 │   └── main.ts                   # Application bootstrap
 ├── src-tauri/                    # Rust Backend (Tauri v2)
+│   ├── nsis/
+│   │   └── installer.nsi         # Custom NSIS template supporting seamless in-place upgrades
 │   ├── src/
-│   │   ├── wpd.rs                # Windows Portable Devices COM wrappers & chunked streaming
-│   │   ├── sync.rs               # Diffing engine, crash recovery, and skip-list manager
+│   │   ├── wpd/                  # Windows Portable Devices (discovery, scan, streaming transfer)
+│   │   ├── sync/                 # Diffing engine, crash recovery, skip-list, and resilient sync
 │   │   ├── lib.rs                # Tauri command dispatch and IPC event emitters
 │   │   └── main.rs               # Executable entrypoint
 │   ├── Cargo.toml                # Rust dependencies (windows, tokio, walkdir, serde)

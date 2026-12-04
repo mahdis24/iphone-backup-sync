@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-04
+
+### Added
+
+- **App Version Badge (`AppHeader.vue`)**: Displays the runtime application version (`vX.Y.Z`) as a pill badge beside the title in the top bar.
+
+### Changed
+
+- **Seamless In-Place NSIS Upgrades (`src-tauri/nsis/installer.nsi`, `tauri.conf.json`)**: Skips the "Uninstall before installing" prompt when upgrading an existing NSIS installation, overwriting binaries and updating registry metadata in-place while preserving user settings.
+- **Modular Frontend & Backend Architecture**: Split `App.vue` into focused components (`src/components/`), composables (`src/composables/`), and utilities (`src/utils/format.ts`), and split `wpd.rs` and `sync.rs` into `src-tauri/src/wpd/` and `src-tauri/src/sync/` submodules.
+
 ## [0.4.7] - 2026-12-03
 
 ### Fixed
