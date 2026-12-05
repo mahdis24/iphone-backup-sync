@@ -68,6 +68,7 @@ const {
   currentProgress,
   currentFileBarKey,
   syncError,
+  syncWarning,
   syncNotice,
   isBusy,
   findScannedFile,
@@ -354,6 +355,7 @@ onUnmounted(() => {
       <StatusBanners
         :selected-device="selectedDevice"
         :sync-error="syncError"
+        :sync-warning="syncWarning"
         :sync-notice="syncNotice" />
 
       <SyncProgressCard

@@ -56,6 +56,10 @@ export interface ScanResult {
   skip_list: string[];
   /** Paths of incomplete transfers cleaned up on startup (crash recovery); will be re-synced. */
   recovered_files: string[];
+  backup_dir_exists?: boolean;
+  backup_read_errors?: number;
+  folders_scanned?: number;
+  scan_warnings?: string[];
 }
 
 export interface SyncProgressPayload {

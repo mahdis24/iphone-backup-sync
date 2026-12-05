@@ -11,7 +11,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use scanner::{
-    diff_and_classify_files, get_lock_file_path, handle_crash_recovery, index_backup_directory,
+    BackupIndex, diff_and_classify_files, get_lock_file_path, handle_crash_recovery,
+    index_backup_directory,
 };
 pub use skip_list::{
     add_skip_entry, clear_skip_entries, get_skip_list_path, load_skip_list, remove_skip_entry,
@@ -68,6 +69,10 @@ pub struct ScanProgressPayload {
     pub percent: u8,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanResult {
     pub files: Vec<ScannedFile>,
@@ -76,6 +81,18 @@ pub struct ScanResult {
     /// Relative paths of files whose incomplete transfers were cleaned up on startup
     /// (crash recovery). These files will appear as NEW in the scan and can be re-synced.
     pub recovered_files: Vec<String>,
+    /// Whether the configured backup directory existed on disk during indexing.
+    #[serde(default = "default_true")]
+    pub backup_dir_exists: bool,
+    /// Number of entries inside the backup directory that could not be read during indexing.
+    #[serde(default)]
+    pub backup_read_errors: usize,
+    /// Number of non-root media folders traversed on the device.
+    #[serde(default)]
+    pub folders_scanned: usize,
+    /// Non-fatal warnings encountered during device scanning or backup indexing.
+    #[serde(default)]
+    pub scan_warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

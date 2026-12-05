@@ -165,8 +165,9 @@ async fn scan_device(
         let mut count = 0;
         let mut last_emit = std::time::Instant::now();
 
-        let files = wpd::scan_files(
-            &device_guard,
+        let scan_outcome = wpd::scan_files(
+            &device_id,
+            device_guard,
             &cancel_scan_flag,
             |folder_or_path, maybe_file| {
                 if maybe_file.is_some() {
@@ -241,7 +242,7 @@ async fn scan_device(
             return Err("Scan cancelled by user".to_string());
         }
 
-        let total_iphone = files.len();
+        let total_iphone = scan_outcome.files.len();
         let _ = app_handle.emit(
             "scan-progress",
             ScanProgressPayload {
@@ -254,9 +255,9 @@ async fn scan_device(
         );
 
         let mut last_cls_emit = std::time::Instant::now();
-        let scan_result = sync::diff_and_classify_files(
-            &files,
-            &backup_index,
+        let mut scan_result = sync::diff_and_classify_files(
+            &scan_outcome.files,
+            &backup_index.entries,
             &storage_dir,
             &cancel_scan_flag,
             |curr, tot| {
@@ -282,13 +283,21 @@ async fn scan_device(
             },
         )?;
 
+        scan_result.backup_dir_exists = backup_index.dir_exists;
+        scan_result.backup_read_errors = backup_index.read_errors;
+        scan_result.folders_scanned = scan_outcome.folders_scanned;
+        scan_result.scan_warnings = scan_outcome.warnings;
+
         let _ = app_handle.emit(
             "scan-progress",
             ScanProgressPayload {
                 stage: "completed".to_string(),
-                message: format!("Scan complete: {} files discovered.", files.len()),
-                current: files.len(),
-                total: files.len(),
+                message: format!(
+                    "Scan complete: {} files discovered.",
+                    scan_outcome.files.len()
+                ),
+                current: scan_outcome.files.len(),
+                total: scan_outcome.files.len(),
                 percent: 100,
             },
         );

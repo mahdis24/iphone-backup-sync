@@ -2,7 +2,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::wpd::stream_file_to_disk;
+pub use crate::wpd::is_recoverable_wpd_error;
+use crate::wpd::{sleep_interruptible, stream_file_to_disk};
 
 use super::{
     CopyingLockInfo, ScannedFile, SyncController, SyncProgressPayload, add_skip_entry,
@@ -51,23 +52,6 @@ pub fn append_troubleshooting_hint(err: String, consecutive_session_errors: usiz
     }
 }
 
-/// Returns `true` when a WPD/MTP error may stem from a stale object ID,
-/// wedged MTP session, or transient device communication fault.
-pub fn is_recoverable_wpd_error(err: &str) -> bool {
-    let lower = err.to_ascii_lowercase();
-    lower.contains("0x8007065d")
-        || lower.contains("0x8007001f")
-        || lower.contains("0x80070015")
-        || lower.contains("0x8007001e")
-        || lower.contains("0x800700aa")
-        || lower.contains("0x80070490")
-        || lower.contains("failed to get device content")
-        || lower.contains("failed to get iportabledeviceresources")
-        || lower.contains("stream read error")
-        || lower.contains("incomplete transfer")
-        || lower.contains("device session is unavailable")
-}
-
 /// Limits full session reopens when many consecutive files fail identically,
 /// recovering immediately for transient glitches without stalling huge queues.
 pub fn should_reopen_session(consecutive_errors: usize) -> bool {
@@ -77,18 +61,11 @@ pub fn should_reopen_session(consecutive_errors: usize) -> bool {
 }
 
 fn interruptible_sleep(duration_ms: u64, controller: &SyncController) {
-    let step_ms = 50;
-    let mut elapsed = 0;
-    while elapsed < duration_ms {
-        if controller.abort_or_skip_flag.load(Ordering::Relaxed)
-            || controller.cancel_sync_flag.load(Ordering::Relaxed)
-        {
-            break;
-        }
-        let chunk = std::cmp::min(step_ms, duration_ms - elapsed);
-        std::thread::sleep(std::time::Duration::from_millis(chunk));
-        elapsed += chunk;
-    }
+    sleep_interruptible(
+        duration_ms,
+        &controller.abort_or_skip_flag,
+        Some(&controller.cancel_sync_flag),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]

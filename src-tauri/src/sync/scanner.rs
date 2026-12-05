@@ -37,50 +37,96 @@ pub fn handle_crash_recovery(storage_dir: &Path) -> Option<String> {
     None
 }
 
+/// Result of indexing the local backup directory, including existence and read-error diagnostics.
+#[derive(Debug, Clone, Default)]
+pub struct BackupIndex {
+    pub entries: HashMap<String, BackupFileInfo>,
+    pub dir_exists: bool,
+    pub read_errors: usize,
+}
+
 pub fn index_backup_directory<F>(
     backup_dir: &Path,
     cancel_flag: &AtomicBool,
     mut on_progress: F,
-) -> Result<HashMap<String, BackupFileInfo>, String>
+) -> Result<BackupIndex, String>
 where
     F: FnMut(usize),
 {
     let mut map = HashMap::new();
     if !backup_dir.exists() {
-        return Ok(map);
+        return Ok(BackupIndex {
+            entries: map,
+            dir_exists: false,
+            read_errors: 0,
+        });
+    }
+    if !backup_dir.is_dir() {
+        return Err(format!(
+            "Backup path '{}' exists but is not a directory.",
+            backup_dir.display()
+        ));
     }
 
     let mut count = 0;
-    for entry in WalkDir::new(backup_dir).into_iter().filter_map(|e| e.ok()) {
+    let mut read_errors = 0;
+    for entry_res in WalkDir::new(backup_dir) {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Scan cancelled by user".to_string());
         }
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                if e.depth() == 0 {
+                    return Err(format!(
+                        "Failed to access backup directory '{}': {}",
+                        backup_dir.display(),
+                        e
+                    ));
+                }
+                read_errors += 1;
+                continue;
+            }
+        };
         if !entry.file_type().is_file() {
             continue;
         }
-        if let (Ok(rel), Ok(meta)) = (entry.path().strip_prefix(backup_dir), entry.metadata()) {
-            let norm = normalize_rel_path(&rel.to_string_lossy());
-            // Ignore incomplete .part fragments
-            if norm.to_ascii_lowercase().ends_with(".part") {
+        let Ok(rel) = entry.path().strip_prefix(backup_dir) else {
+            read_errors += 1;
+            continue;
+        };
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                read_errors += 1;
                 continue;
             }
-            let lower = norm.to_lowercase();
-            map.insert(
-                lower,
-                BackupFileInfo {
-                    actual_relative_path: norm,
-                    size: meta.len(),
-                },
-            );
-            count += 1;
-            if count % 200 == 0 {
-                on_progress(count);
-            }
+        };
+        let norm = normalize_rel_path(&rel.to_string_lossy());
+        // Ignore incomplete .part fragments
+        if norm.to_ascii_lowercase().ends_with(".part") {
+            continue;
+        }
+        let lower = norm.to_lowercase();
+        map.insert(
+            lower,
+            BackupFileInfo {
+                actual_relative_path: norm,
+                size: meta.len(),
+            },
+        );
+        count += 1;
+        if count % 200 == 0 {
+            on_progress(count);
         }
     }
     on_progress(count);
 
-    Ok(map)
+    Ok(BackupIndex {
+        entries: map,
+        dir_exists: true,
+        read_errors,
+    })
 }
 
 pub fn diff_and_classify_files<F>(
@@ -192,6 +238,10 @@ where
         summary,
         skip_list,
         recovered_files,
+        backup_dir_exists: true,
+        backup_read_errors: 0,
+        folders_scanned: 0,
+        scan_warnings: Vec::new(),
     })
 }
 
@@ -323,5 +373,44 @@ mod tests {
         assert!(after_remove.is_empty());
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_index_backup_directory_tracks_existence_and_ignores_part_files() {
+        let base_dir = std::env::temp_dir().join(format!(
+            "iphone_backup_sync_index_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base_dir);
+        let cancel = AtomicBool::new(false);
+
+        let missing = index_backup_directory(&base_dir.join("missing"), &cancel, |_| {}).unwrap();
+        assert!(!missing.dir_exists);
+        assert_eq!(missing.read_errors, 0);
+        assert!(missing.entries.is_empty());
+
+        let nested = base_dir.join("DCIM").join("100APPLE");
+        fs::create_dir_all(&nested).unwrap();
+        let photo_path = nested.join("IMG_0001.JPG");
+        let part_path = nested.join("IMG_0002.JPG.part");
+        fs::write(&photo_path, b"hello").unwrap();
+        fs::write(&part_path, b"partial").unwrap();
+
+        let file_err = index_backup_directory(&photo_path, &cancel, |_| {});
+        assert!(file_err.is_err());
+
+        let indexed = index_backup_directory(&base_dir, &cancel, |_| {}).unwrap();
+        assert!(indexed.dir_exists);
+        assert_eq!(indexed.read_errors, 0);
+        assert_eq!(indexed.entries.len(), 1);
+        assert_eq!(
+            indexed
+                .entries
+                .get("dcim/100apple/img_0001.jpg")
+                .map(|e| e.size),
+            Some(5)
+        );
+
+        let _ = fs::remove_dir_all(&base_dir);
     }
 }

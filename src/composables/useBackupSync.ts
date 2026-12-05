@@ -14,6 +14,7 @@ import type {
 import { getErrorMessage, normalizeSkipKey } from '../utils/format'
 
 const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
+const STORAGE_KEY_LAST_SCAN_COUNTS = 'iphone_backup_sync_last_scan_counts'
 
 function loadSavedBackupPath(): string | null {
   try {
@@ -24,6 +25,33 @@ function loadSavedBackupPath(): string | null {
     return val && val.trim() ? val.trim() : null
   } catch {
     return null
+  }
+}
+
+function loadLastScanCounts(): Record<string, number> {
+  try {
+    const raw =
+      typeof window !== 'undefined' ?
+        localStorage.getItem(STORAGE_KEY_LAST_SCAN_COUNTS)
+      : null
+    if (!raw) return {}
+    const parsed: unknown = JSON.parse(raw)
+    return parsed && typeof parsed === 'object' ?
+        (parsed as Record<string, number>)
+      : {}
+  } catch {
+    return {}
+  }
+}
+
+function saveLastScanCount(deviceId: string, count: number) {
+  try {
+    if (typeof window === 'undefined' || count <= 0) return
+    const counts = loadLastScanCounts()
+    counts[deviceId] = count
+    localStorage.setItem(STORAGE_KEY_LAST_SCAN_COUNTS, JSON.stringify(counts))
+  } catch {
+    // Ignore storage errors in restricted webview contexts
   }
 }
 
@@ -84,6 +112,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
   const currentProgress = ref<SyncProgressPayload | null>(null)
   const currentFileBarKey = ref(0)
   const syncError = ref<string | null>(null)
+  const syncWarning = ref<string | null>(null)
   const syncNotice = ref<string | null>(null)
 
   let prevProgressPath = ''
@@ -254,6 +283,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     summary.value = createEmptySummary()
     currentProgress.value = null
     syncError.value = null
+    syncWarning.value = null
     syncNotice.value =
       manual && nextDevice && prevId !== null ?
         `Switched source device to "${nextDevice.name}". Run a scan to inspect its files.`
@@ -313,6 +343,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       percent: 5
     }
     syncNotice.value = null
+    syncWarning.value = null
     syncError.value = null
 
     try {
@@ -330,11 +361,64 @@ export function useBackupSync(options: UseBackupSyncOptions) {
         error_count: 0
       }
       options.onSyncListFromScan(result.skip_list)
+
+      const warnings: string[] = []
+      if (result.backup_dir_exists === false) {
+        warnings.push(
+          `Backup directory "${trimmedBackupDir}" does not exist yet (Total in Backup: 0). If your existing backup is in another folder or on an external drive, select it via Browse... before syncing.`
+        )
+      }
+      if ((result.backup_read_errors ?? 0) > 0) {
+        warnings.push(
+          `${result.backup_read_errors?.toLocaleString()} item(s) in "${trimmedBackupDir}" could not be read during backup indexing; some backed-up files may appear as NEW.`
+        )
+      }
+      if (result.scan_warnings && result.scan_warnings.length > 0) {
+        warnings.push(...result.scan_warnings)
+      }
+
+      const prevCounts = loadLastScanCounts()
+      const prevCount = prevCounts[device.id]
+      const hasPrevDrop =
+        typeof prevCount === 'number' &&
+        prevCount >= 500 &&
+        result.files.length < prevCount * 0.8
+      const hasBackupMismatchDrop =
+        result.summary.total_backup_files >= 500 &&
+        result.files.length < result.summary.total_backup_files * 0.8
+
+      if (hasPrevDrop || hasBackupMismatchDrop) {
+        const baselineParts: string[] = []
+        if (hasPrevDrop) {
+          baselineParts.push(`previous scan: ${prevCount.toLocaleString()}`)
+        }
+        if (hasBackupMismatchDrop) {
+          baselineParts.push(
+            `backup has ${result.summary.total_backup_files.toLocaleString()} files`
+          )
+        }
+        warnings.push(
+          `Only ${result.files.length.toLocaleString()} files were discovered on "${device.name}" (${baselineParts.join(', ')}). On large libraries, iOS MTP can expose a partial folder list if the phone locked, Photos/iCloud is busy, or the USB session stalled. Keep your iPhone unlocked on the home screen, use a direct USB port, and re-scan.`
+        )
+      }
+
+      if (!hasPrevDrop && result.files.length > 0) {
+        saveLastScanCount(device.id, result.files.length)
+      }
+
+      syncWarning.value = warnings.length > 0 ? warnings.join('\n') : null
+
+      const folderSuffix =
+        result.folders_scanned && result.folders_scanned > 0 ?
+          ` across ${result.folders_scanned.toLocaleString()} folders`
+        : ''
+      const scanSummaryText = `Scan complete: ${result.files.length.toLocaleString()} files discovered${folderSuffix} (${result.summary.new_count.toLocaleString()} new, ${result.summary.mismatch_count.toLocaleString()} size mismatch).`
+
       if (result.recovered_files && result.recovered_files.length > 0) {
         const count = result.recovered_files.length
-        syncNotice.value = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced. Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+        syncNotice.value = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced. ${scanSummaryText}`
       } else {
-        syncNotice.value = `Scan complete: ${result.files.length.toLocaleString()} files discovered (${result.summary.new_count} new, ${result.summary.mismatch_count} size mismatch).`
+        syncNotice.value = scanSummaryText
       }
     } catch (err: unknown) {
       const msg = getErrorMessage(err, 'Scan failed')
@@ -399,6 +483,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     batchErrorCount = 0
     resetCurrentFileBarTracking()
     syncError.value = null
+    syncWarning.value = null
     syncNotice.value = initialNotice
 
     try {
@@ -630,6 +715,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     currentProgress,
     currentFileBarKey,
     syncError,
+    syncWarning,
     syncNotice,
     isBusy,
     findScannedFile,
