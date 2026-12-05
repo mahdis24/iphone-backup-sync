@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-05
+
+### Fixed
+
+- **Silent WPD Folder Skips & Scan Session Recovery (`wpd/scan.rs`, `wpd/mod.rs`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Replaced recursive `EnumObjects` traversal with an iterative DFS loop that closes each folder's `IEnumPortableDeviceObjectIDs` handle before descending into subfolders, avoiding nested open enumerators on large libraries.
+  - Removed silent `Err(_) => continue` / empty-metadata skips on `GetValues`: falls back from selective scan keys to full property reads (`None`), checks `EnumObjects` when type and size are missing, retries and cleanly reopens the WPD session on transient errors (re-resolving folder paths when needed), fails on persistent bus/session drops, and records any non-fatal unreadable objects in `scan_warnings`.
+  - Shared `is_recoverable_wpd_error` and `sleep_interruptible` helpers between WPD scanning and sync transfers (`sync/transfer.rs`).
+- **Backup Directory Diagnostics (`sync/scanner.rs`, `sync/mod.rs`, `lib.rs`)**:
+  - Updated `index_backup_directory` to return `BackupIndex` (`entries`, `dir_exists`, `read_errors`), fail on non-directory or inaccessible root paths, and count unreadable subdirectories/files instead of silently ignoring `WalkDir` errors.
+
+### Added
+
+- **Scan & Backup Warning Banners (`StatusBanners.vue`, `useBackupSync.ts`, `types.ts`)**:
+  - Added a dedicated `syncWarning` banner in `StatusBanners.vue` that alerts the user when the configured backup directory does not exist yet (`Total in Backup: 0`), when backup entries fail to read, when WPD scan warnings occur, or when discovered device files drop below 80% of the previous scan or existing backup count.
+  - Included traversed folder counts (`across N folders`) in the scan completion notice.
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
