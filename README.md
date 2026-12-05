@@ -100,7 +100,7 @@ To avoid mid-transfer iOS transcoding failures (`"Incomplete transfer"` byte mis
 3. Scroll to the bottom under **Transfer to Mac or PC** and select **Keep Originals**.
 4. If you use **iCloud Photos**, select **Download and Keep Originals** instead of **Optimize iPhone Storage** so full-resolution files are stored locally on the device (cloud-only placeholders cannot be streamed over USB MTP and can trigger `0x8007065D` errors).
 
-Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG or ProRes/H.264 transcoding, which can cause reported `WPD_OBJECT_SIZE` values to differ from the transcoded stream length (`"Incomplete transfer: received X of Y bytes"`) as well as MTP stream timeouts. For large libraries, prefer a direct motherboard USB port rather than an unpowered hub.
+Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG or ProRes/H.264 transcoding, which can cause reported `WPD_OBJECT_SIZE` values to differ from the transcoded stream length (`"Incomplete transfer: received X of Y bytes"`) as well as MTP stream timeouts. For large libraries, keep your iPhone unlocked on the home screen during the scan, prefer a direct motherboard USB port rather than an unpowered hub, and verify **Backup Directory** points to your existing backup drive/folder if **Total in Backup** shows `0`.
 
 ---
 
@@ -115,7 +115,7 @@ Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG 
 - **Custom Context Menu & Granular Actions:** Right-click any table row to immediately sync that specific file or toggle its inclusion in the persistent skip list.
 - **Interactive Metric Filters:** Summary cards (Total on iPhone, Total in Backup, NEW Files, Size Mismatch, Already Backed Up, Blacklisted) act as live filters for the table, with a dedicated "Failed" filter for unreadable items that automatically returns to pending when resolved.
 - **Resilient Sync Error Recovery:** Files encountering MTP read or stream faults (such as `0x8007001E`, `0x8007065D`, or `"Incomplete transfer"`) are inspected via `GetSupportedResources`, tagged with `ERROR` status and actionable troubleshooting hints, and skip redundant session reopens once repeated `"Incomplete transfer"` size mismatches are confirmed deterministic.
-- **Recursive DCIM Scanning:** Recursively traverses the iPhone storage root using targeted WPD property keys, automatically discovering all media subdirectories (`DCIM/*APPLE`, `YYYYMM_*`) and surfacing storage enumeration failures explicitly instead of reporting an empty scan.
+- **Resilient DCIM Scanning & Diagnostics:** Iteratively traverses the iPhone storage root (closing each folder's WPD enumerator before descending), falls back to full property reads and reopens wedged WPD sessions on transient faults, reports traversed folder counts, and surfaces warning banners for unreadable objects, missing/unmounted backup directories, or sudden file-count drops between scans.
 - **Byte-Exact Diffing & Classification:** Scans destination folders via indexed hash maps, classifying assets into:
   - `NEW`: Asset does not exist in target backup directory.
   - `MISMATCH`: Asset exists with a different file size.
