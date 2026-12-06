@@ -35,7 +35,7 @@
 | **Incremental Sync**                      | **Yes** - indexes destination and copies only new or modified assets                                              | **No** - manual drag-and-drop; re-evaluates all files on every copy                                       | **Partial** - iTunes creates opaque device image; iCloud syncs through cloud                        |
 | **Conflict & Duplicate Handling**         | **Non-destructive** - preserves originals, saves size mismatches as `<stem>_new.<ext>`, skips verified duplicates | **Destructive / Guesswork** - prompts to overwrite or skip without byte verification                      | **Opaque** - overwrites or replaces local files based on cloud cache state                          |
 | **Scan Transparency**                     | **High** - multi-stage real-time progress with live counters for enumeration, backup indexing, and diffing        | **None** - opaque green loading bar without file counts or phase indicators                               | **None** - indeterminate spinning indicator                                                         |
-| **Connection Stability & Crash Recovery** | **High** - atomic `.part` streaming, strict byte verification, and safe lockfile crash recovery                   | **Poor** - freezes with _"Catastrophic failure"_ or _"Device unreachable"_, leaving corrupt partial files | **Moderate / Rigid** - fails entire backup batch if a single connection timeout occurs              |
+| **Connection Stability & Crash Recovery** | **High** - atomic `.part` streaming, strict byte verification, resumable scan checkpoints, drive keep-alive, and clean disconnect pause/resume | **Poor** - freezes with _"Catastrophic failure"_ or _"Device unreachable"_, leaving corrupt partial files | **Moderate / Rigid** - fails entire backup batch if a single connection timeout occurs              |
 | **Cancellation & Stop**                   | **Safe & Instant** - dedicated Cancel Scan and Stop Sync buttons; automatically removes partial `.part` fragments | **Unresponsive** - canceling often hangs Explorer or leaves corrupt truncated files                       | **Slow / Incomplete** - canceling may invalidate local cache or require full restart                |
 | **Granular File Actions**                 | **Yes** - right-click table rows to sync single files or toggle skip status; interactive metric filters           | **Limited** - all-or-nothing Explorer batch queues                                                        | **None** - monolithic sync without individual item controls                                         |
 | **Cloud & Subscription Requirements**     | **Zero** - 100% offline, local direct USB transfer                                                                | **Zero** - offline USB, but hampered by MTP driver stalls                                                 | **Required for Full Library** - requires Apple ID and paid iCloud storage plans for large libraries |
@@ -100,7 +100,7 @@ To avoid mid-transfer iOS transcoding failures (`"Incomplete transfer"` byte mis
 3. Scroll to the bottom under **Transfer to Mac or PC** and select **Keep Originals**.
 4. If you use **iCloud Photos**, select **Download and Keep Originals** instead of **Optimize iPhone Storage** so full-resolution files are stored locally on the device (cloud-only placeholders cannot be streamed over USB MTP and can trigger `0x8007065D` errors).
 
-Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG or ProRes/H.264 transcoding, which can cause reported `WPD_OBJECT_SIZE` values to differ from the transcoded stream length (`"Incomplete transfer: received X of Y bytes"`) as well as MTP stream timeouts. For large libraries, keep your iPhone unlocked on the home screen during the scan, prefer a direct motherboard USB port rather than an unpowered hub, and verify **Backup Directory** points to your existing backup drive/folder if **Total in Backup** shows `0`.
+Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG or ProRes/H.264 transcoding, which can cause reported `WPD_OBJECT_SIZE` values to differ from the transcoded stream length (`"Incomplete transfer: received X of Y bytes"`) as well as MTP stream timeouts. For large libraries, keep your iPhone unlocked on the home screen during the scan, prefer a direct motherboard USB port rather than an unpowered hub, leave **Keep backup drive & PC awake during scan/sync** enabled when backing up to external HDDs, and verify **Backup Directory** points to your existing backup drive/folder if **Total in Backup** shows `0`. If a USB disconnect or drive freeze interrupts a scan or sync, use **Resume Scan**, **Retry Backup Check**, or **Start Sync** to continue from saved progress.
 
 ---
 
@@ -116,6 +116,9 @@ Selecting _Keep Originals_ prevents iOS from attempting on-the-fly HEIC-to-JPEG 
 - **Interactive Metric Filters:** Summary cards (Total on iPhone, Total in Backup, NEW Files, Size Mismatch, Already Backed Up, Blacklisted) act as live filters for the table, with a dedicated "Failed" filter for unreadable items that automatically returns to pending when resolved.
 - **Resilient Sync Error Recovery:** Files encountering MTP read or stream faults (such as `0x8007001E`, `0x8007065D`, or `"Incomplete transfer"`) are inspected via `GetSupportedResources`, tagged with `ERROR` status and actionable troubleshooting hints, and skip redundant session reopens once repeated `"Incomplete transfer"` size mismatches are confirmed deterministic.
 - **Resilient DCIM Scanning & Diagnostics:** Iteratively traverses the iPhone storage root (closing each folder's WPD enumerator before descending), falls back to full property reads and reopens wedged WPD sessions on transient faults, reports traversed folder counts, and surfaces warning banners for unreadable objects, missing/unmounted backup directories, or sudden file-count drops between scans.
+- **Resumable Scan Checkpoints & Decoupled Backup Check:** Incrementally persists discovered files (`scan_files.jsonl`) and remaining folder paths (`scan_state.json`) during scans so USB disconnects or restarts can **Resume Scan** from remaining folders, and caches completed device scans so external drive indexing failures can run **Retry Backup Check** (or **Load & Check Backup** after restart) without re-scanning the iPhone.
+- **External Drive Keep-Alive & System Wake Lock:** Optionally (enabled by default) flushes a hidden `.iphone-backup-sync.keepalive` marker in the destination directory every 45 seconds and holds a Windows `SetThreadExecutionState` wake lock so external USB HDDs and the PC stay awake during long scans and transfers.
+- **Graceful Disconnect Pause & Per-Folder ID Cache:** Waits through a brief reconnect grace window if the iPhone disconnects or the backup drive freezes mid-sync, then pauses cleanly with remaining items intact instead of failing the rest of the queue, preserves loaded scan results across transient unplugs, and refreshes stale WPD object IDs per folder in one pass.
 - **Byte-Exact Diffing & Classification:** Scans destination folders via indexed hash maps, classifying assets into:
   - `NEW`: Asset does not exist in target backup directory.
   - `MISMATCH`: Asset exists with a different file size.
@@ -153,7 +156,7 @@ iphone-backup-sync/
 │   │   └── installer.nsi         # Custom NSIS template supporting seamless in-place upgrades
 │   ├── src/
 │   │   ├── wpd/                  # Windows Portable Devices (discovery, scan, streaming transfer)
-│   │   ├── sync/                 # Diffing engine, crash recovery, skip-list, and resilient sync
+│   │   ├── sync/                 # Diffing engine, scan checkpoints, drive keep-alive, crash recovery, skip-list, and resilient sync
 │   │   ├── lib.rs                # Tauri command dispatch and IPC event emitters
 │   │   └── main.rs               # Executable entrypoint
 │   ├── Cargo.toml                # Rust dependencies (windows, tokio, walkdir, serde)
@@ -236,11 +239,11 @@ Compiled binaries and NSIS installer (`.exe`) are output to:
 1. Connect your iPhone to your Windows PC with a high-quality USB cable.
 2. Unlock your iPhone and tap **Trust This Computer** if prompted.
 3. Launch **iPhone Backup Sync**. The detected device will appear in the top-right status badge.
-4. Click **Browse...** to select your target backup directory on any internal, external, or networked drive.
-5. Click **Scan iPhone**. Monitor live progress across MTP connection, device enumeration, backup indexing, and diff comparison. Click **Cancel Scan** at any time to abort.
+4. Click **Browse...** to select your target backup directory on any internal, external, or networked drive. Keep **Keep backup drive & PC awake during scan/sync** checked when writing to external USB HDDs.
+5. Click **Scan iPhone**. Monitor live progress across MTP connection, device enumeration, backup indexing, and diff comparison. Click **Cancel Scan** at any time to abort, or use **Resume Scan** / **Retry Backup Check** if a USB disconnect or drive error interrupts the scan.
 6. Review the classified file table or click summary metric cards to filter by file category (`NEW`, `Size Mismatch`, `Verified Ignored`, `Failed`, etc.).
 7. (Optional) Right-click any file row to **Sync this file** individually or toggle **Skip file**.
-8. Click **Start Sync** to initiate incremental chunked copying.
+8. Click **Start Sync** to initiate incremental chunked copying. If a connection drop pauses the transfer, reconnect your device or drive and click **Start Sync** again to resume pending files.
 9. Use <kbd>S</kbd> or **Skip Current** at any point during active transfer to skip an unresponsive asset, or click **Stop Sync** to cleanly abort the entire operation without leaving incomplete files.
 
 ---
@@ -254,6 +257,8 @@ Compiled binaries and NSIS installer (`.exe`) are output to:
 | **Skip Current File**    | <kbd>S</kbd> / **Skip Current** button | Abort in-flight file, delete `.part` fragment, and add to skip list (ignores modifier combos and inputs) |
 | **Stop Synchronization** | **Stop Sync** button                   | Terminate batch transfer immediately and safely purge partial files                                      |
 | **Cancel Scan**          | **Cancel Scan** button                 | Abort ongoing device scan and indexing without freezing                                                  |
+| **Resume / Retry / Discard** | Checkpoint banner actions              | Resume an interrupted scan, retry backup check without re-scanning iPhone, or discard saved scan state   |
+| **Keep Drive &amp; PC Awake** | Control bar checkbox              | Periodically keep external backup HDDs active and prevent Windows idle sleep during scans and transfers   |
 | **Category Filters**     | Click metric cards / tabs              | Filter table by status (`All Pending`, `New`, `Mismatch`, `Failed`, `Skip List`)                         |
 
 ---

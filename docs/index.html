@@ -587,12 +587,12 @@
                 <polyline points="10 9 9 9 8 9"></polyline>
               </svg>
             </div>
-            <h3 class="feature-title">Atomic Streaming &amp; Crash Recovery</h3>
+            <h3 class="feature-title">Resumable Checkpoints &amp; Crash Recovery</h3>
             <p class="feature-desc">
               Streams media in 64 KB - 256 KB chunks into temporary
-              <code>.part</code> files, atomically renaming only when verified.
-              Accidental cable disconnects or crashes clean up automatically on
-              restart.
+              <code>.part</code> files, saves scan checkpoints per folder, keeps
+              external drives awake, and pauses cleanly on disconnect so you can
+              resume without starting over.
             </p>
           </article>
 
@@ -706,7 +706,8 @@
                 </th>
                 <td class="highlight-col">
                   <strong class="badge-status success">High</strong> - atomic
-                  <code>.part</code> streaming &amp; lockfile tracking
+                  <code>.part</code> streaming, resumable checkpoints, drive
+                  keep-alive &amp; clean pause/resume
                 </td>
                 <td>
                   <span class="badge-status error">Poor</span> - stalls with
@@ -893,8 +894,9 @@
                   <span class="badge-status success">High</span>
                 </div>
                 <p class="mob-comp-detail">
-                  Direct chunked <code>.part</code> streaming and safe lockfile
-                  crash recovery.
+                  Direct chunked <code>.part</code> streaming, resumable scan
+                  checkpoints, drive keep-alive, and clean disconnect
+                  pause/resume.
                 </p>
               </div>
               <div class="mob-comp-row">
@@ -1111,7 +1113,8 @@
             </p>
             <div class="step-tip">
               <strong>Controls:</strong> Press <kbd>S</kbd> to skip unreadable
-              files or stop sync safely at any time.
+              files, keep external HDDs awake automatically, or resume
+              interrupted scans and transfers without starting over.
             </div>
           </div>
         </div>
