@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-06
+
+### Added
+
+- **Persisted & Resumable Scan Checkpoints (`sync/checkpoint.rs`, `wpd/scan.rs`, `lib.rs`, `StatusBanners.vue`, `useBackupSync.ts`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Incrementally persists discovered files (`scan_files.jsonl`) and remaining DFS folder paths (`scan_state.json` with raw WPD paths) in `app_data_dir`, ignoring truncated trailing lines and zero-progress checkpoints.
+  - Added `get_scan_checkpoint`, `discard_scan_checkpoint`, and `resume` scan support with UI banners to **Resume Scan** after a USB disconnect, **Retry Backup Check** when local backup indexing fails, or **Load & Check Backup** on app restart without re-scanning the iPhone.
+- **External Backup Drive Keep-Alive & Windows Wake Lock (`sync/keep_alive.rs`, `sync/scanner.rs`, `ControlBar.vue`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Added `DriveKeepAliveGuard` (flushing a hidden `.iphone-backup-sync.keepalive` marker every 45 seconds while `backup_dir` exists, ignored during backup indexing and cleaned up on exit) and `WakeLockGuard` (`SetThreadExecutionState`) to prevent external USB HDD spin-down and PC idle sleep during long scans and transfers.
+  - Added a persistent **Keep backup drive & PC awake during scan/sync** toggle in `ControlBar.vue` (enabled by default).
+- **Per-Folder Object-ID Refresh Cache (`wpd/scan.rs`, `sync/transfer.rs`)**:
+  - Added `list_folder_object_ids` and a per-folder ID cache in `execute_sync` so stale WPD object IDs from resumed scans or reopened sessions are refreshed once per folder instead of walking from `"DEVICE"` on every file.
+
+### Fixed
+
+- **Clean Sync Pause on iPhone Disconnect or Frozen Backup Drive (`sync/transfer.rs`, `wpd/mod.rs`, `useBackupSync.ts`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Added USB disconnect codes (`0x8007048F`, `0x80070037`, `0x80070016`, `0x800703E3`) to `is_recoverable_wpd_error` and immediate disconnect verification across changing WPD error classes (`reopen_device_with_grace`).
+  - Added transient root retries in `index_backup_directory` and `is_destination_unavailable_error` retries/clean pause in `execute_sync` (`os error 21`, `1167`, `1117`, `433`, `55`, `3`, `121`) instead of marching through the remaining queue and marking unattempted files as `ERROR`.
+  - Preserved loaded `scannedFiles` across transient device disconnects/refreshes unless switching to a different physical device, and stopped silently continuing past recoverable WPD errors on top-level storage containers during scans.
+
 ## [0.5.1] - 2026-12-05
 
 ### Fixed
