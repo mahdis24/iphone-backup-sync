@@ -1,6 +1,7 @@
 <script setup lang="ts">
 defineProps<{
   backupPath: string
+  keepDriveAwake: boolean
   hasSelectedDevice: boolean
   isScanning: boolean
   isCancellingScan: boolean
@@ -12,6 +13,7 @@ defineProps<{
 
 const emit = defineEmits<{
   (e: 'update:backupPath', value: string): void
+  (e: 'update:keepDriveAwake', value: boolean): void
   (e: 'browse'): void
   (e: 'scan'): void
   (e: 'cancel-scan'): void
@@ -23,6 +25,11 @@ const emit = defineEmits<{
 function onPathInput(event: Event) {
   const input = event.target as HTMLInputElement | null
   emit('update:backupPath', input?.value ?? '')
+}
+
+function onKeepAwakeChange(event: Event) {
+  const input = event.target as HTMLInputElement | null
+  emit('update:keepDriveAwake', Boolean(input?.checked))
 }
 </script>
 
@@ -165,6 +172,21 @@ function onPathInput(event: Event) {
         </button>
       </div>
     </div>
+
+    <div class="options-row">
+      <label
+        class="keep-awake-toggle"
+        :class="{ disabled: isSyncing || isScanning }"
+        title="Periodically flushes a tiny hidden keep-alive file in the backup directory and holds a Windows wake lock so external HDDs do not spin down or freeze during long operations">
+        <input
+          type="checkbox"
+          :checked="keepDriveAwake"
+          :disabled="isSyncing || isScanning"
+          @change="onKeepAwakeChange" />
+        <span>Keep backup drive &amp; PC awake during scan/sync</span>
+        <span class="keep-awake-hint">(prevents external HDD sleep)</span>
+      </label>
+    </div>
   </section>
 </template>
 
@@ -226,5 +248,41 @@ function onPathInput(event: Event) {
   display: flex;
   gap: 8px;
   align-items: center;
+}
+
+.options-row {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #232838;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.keep-awake-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+  color: #cbd5e1;
+  cursor: pointer;
+  user-select: none;
+}
+
+.keep-awake-toggle.disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.keep-awake-toggle input[type='checkbox'] {
+  accent-color: #3b82f6;
+  width: 14px;
+  height: 14px;
+  cursor: inherit;
+}
+
+.keep-awake-hint {
+  color: #64748b;
+  font-size: 0.74rem;
 }
 </style>

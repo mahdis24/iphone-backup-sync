@@ -1,6 +1,7 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use serde::{Deserialize, Serialize};
 use windows::Win32::Devices::PortableDevices::*;
 use windows::Win32::System::Com::*;
 use windows::core::{GUID, PCWSTR, PWSTR};
@@ -16,6 +17,7 @@ const MAX_FOLDER_ENUM_ATTEMPTS: usize = 3;
 const MAX_OBJECT_PROP_ATTEMPTS: usize = 3;
 const SCAN_RETRY_DELAY_MS: u64 = 200;
 const MAX_RECORDED_WARNINGS: usize = 10;
+const CHECKPOINT_FILE_BATCH_SIZE: usize = 100;
 
 /// Result of scanning files on an open WPD device, including diagnostics for partial-scan warnings.
 #[derive(Debug, Clone, Default)]
@@ -104,10 +106,36 @@ impl<'a> ScanSession<'a> {
     }
 }
 
-struct PendingFolder {
-    object_id: String,
-    rel_path: String,
-    is_device_root: bool,
+/// Serializable DFS stack entry representing a folder queued for WPD enumeration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingFolder {
+    pub object_id: String,
+    pub rel_path: String,
+    #[serde(default)]
+    pub raw_path: Vec<String>,
+    pub is_device_root: bool,
+    #[serde(skip)]
+    pub needs_id_refresh: bool,
+}
+
+/// Previously saved scan state passed into `scan_files_resumable` to continue an interrupted scan.
+#[derive(Debug, Clone, Default)]
+pub struct ScanResumeSeed {
+    pub files: Vec<DeviceFile>,
+    pub pending_folders: Vec<PendingFolder>,
+    pub folders_scanned: usize,
+    pub skipped_unreadable_objects: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Incremental checkpoint payload emitted during `scan_files_resumable`.
+pub struct ScanCheckpointUpdate<'a> {
+    pub new_files: &'a [DeviceFile],
+    pub pending_folders: &'a [PendingFolder],
+    pub folders_scanned: usize,
+    pub skipped_unreadable_objects: usize,
+    pub warnings: &'a [String],
+    pub force_save: bool,
 }
 
 enum EnumChildError {
@@ -272,12 +300,8 @@ unsafe fn enumerate_folder_children_with_retry(
                 }
 
                 if session.reopen(cancel_flag)?
-                    && !folder.rel_path.is_empty()
-                    && let Ok(Some(fresh_id)) = find_object_id_by_path(
-                        &session.handles()?.device,
-                        &folder.rel_path,
-                        cancel_flag,
-                    )
+                    && let Some(fresh_id) =
+                        unsafe { resolve_folder_id_with_session(session, folder, cancel_flag)? }
                 {
                     folder.object_id = fresh_id;
                 }
@@ -303,6 +327,24 @@ unsafe fn read_object_values_once(
             }
         }
     }
+}
+
+unsafe fn read_object_values_with_fallback(
+    properties: &IPortableDeviceProperties,
+    pc_obj: PCWSTR,
+    lookup_keys: Option<&IPortableDeviceKeyCollection>,
+) -> windows::core::Result<IPortableDeviceValues> {
+    let values = unsafe { read_object_values_once(properties, pc_obj, lookup_keys) }?;
+    if lookup_keys.is_some() {
+        let missing_type = unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }.is_err();
+        let missing_name = unsafe { read_object_display_name(&values) }.is_empty();
+        if (missing_type || missing_name)
+            && let Ok(full_values) = unsafe { properties.GetValues(pc_obj, None) }
+        {
+            return Ok(full_values);
+        }
+    }
+    Ok(values)
 }
 
 unsafe fn read_child_properties_with_retry(
@@ -361,34 +403,207 @@ unsafe fn read_child_properties_with_retry(
     Ok(PropReadOutcome::NonFatalUnreadable(last_err))
 }
 
-/// Recursively enumerates all files on a WPD device starting from `"DEVICE"`,
-/// closing each folder's enumerator before descending and recovering transient session faults.
-pub fn scan_files<F>(
+fn normalize_scan_key(rel_path: &str) -> String {
+    rel_path
+        .replace('\\', "/")
+        .trim_start_matches('/')
+        .to_lowercase()
+}
+
+fn mark_stack_needs_refresh(stack: &mut [PendingFolder]) {
+    for pending in stack {
+        if !pending.is_device_root {
+            pending.needs_id_refresh = true;
+        }
+    }
+}
+
+fn stack_with_current(stack: &[PendingFolder], current: &PendingFolder) -> Vec<PendingFolder> {
+    let mut combined = Vec::with_capacity(stack.len() + 1);
+    combined.extend_from_slice(stack);
+    combined.push(current.clone());
+    combined
+}
+
+fn flush_checkpoint_batch<C>(
+    pending_batch: &mut Vec<DeviceFile>,
+    pending_folders: &[PendingFolder],
+    outcome: &ScanFilesOutcome,
+    force_save: bool,
+    on_checkpoint: &mut C,
+) -> Result<(), String>
+where
+    C: FnMut(ScanCheckpointUpdate<'_>) -> Result<(), String>,
+{
+    if pending_batch.is_empty() && !force_save {
+        return Ok(());
+    }
+    on_checkpoint(ScanCheckpointUpdate {
+        new_files: pending_batch.as_slice(),
+        pending_folders,
+        folders_scanned: outcome.folders_scanned,
+        skipped_unreadable_objects: outcome.skipped_unreadable_objects,
+        warnings: outcome.warnings.as_slice(),
+        force_save,
+    })?;
+    pending_batch.clear();
+    Ok(())
+}
+
+unsafe fn resolve_folder_id_with_session(
+    session: &mut ScanSession<'_>,
+    folder: &PendingFolder,
+    cancel_flag: &AtomicBool,
+) -> Result<Option<String>, String> {
+    if folder.is_device_root {
+        return Ok(Some("DEVICE".to_string()));
+    }
+    let device = &session.handles()?.device;
+    if !folder.raw_path.is_empty() {
+        resolve_exact_raw_path(device, &folder.raw_path, cancel_flag)
+    } else if !folder.rel_path.is_empty() {
+        find_object_id_by_path(device, &folder.rel_path, cancel_flag)
+    } else {
+        Ok(Some(folder.object_id.clone()))
+    }
+}
+
+unsafe fn resolve_pending_folder_with_retry(
+    session: &mut ScanSession<'_>,
+    folder: &PendingFolder,
+    cancel_flag: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..MAX_FOLDER_ENUM_ATTEMPTS {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Scan cancelled by user".to_string());
+        }
+        match unsafe { resolve_folder_id_with_session(session, folder, cancel_flag) } {
+            Ok(id) => return Ok(id),
+            Err(err) => {
+                let recoverable = is_recoverable_wpd_error(&err);
+                last_err = err;
+                if attempt + 1 >= MAX_FOLDER_ENUM_ATTEMPTS || !recoverable {
+                    break;
+                }
+                session.reopen(cancel_flag)?;
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Recursively enumerates all files on a WPD device starting from `"DEVICE"` or from a
+/// saved `ScanResumeSeed`, persisting folder-level checkpoints and recovering transient faults.
+pub fn scan_files_resumable<F, C>(
     device_pnp_id: &str,
     device: WpdDeviceGuard,
     cancel_flag: &AtomicBool,
+    seed: Option<ScanResumeSeed>,
     mut on_progress: F,
+    mut on_checkpoint: C,
 ) -> Result<ScanFilesOutcome, String>
 where
     F: FnMut(&str, Option<&DeviceFile>),
+    C: FnMut(ScanCheckpointUpdate<'_>) -> Result<(), String>,
 {
     unsafe {
         let scan_keys = create_scan_property_keys();
         let mut session = ScanSession::new(device_pnp_id, device, scan_keys)?;
 
         let mut outcome = ScanFilesOutcome::default();
+        let mut index_by_rel_path: HashMap<String, usize> = HashMap::new();
+        let mut stack: Vec<PendingFolder>;
         let mut enumerated_any = false;
         let mut first_root_err: Option<String> = None;
 
-        let mut stack = vec![PendingFolder {
-            object_id: "DEVICE".to_string(),
-            rel_path: String::new(),
-            is_device_root: true,
-        }];
+        if let Some(seed_state) = seed {
+            for item in seed_state.files {
+                let key = normalize_scan_key(&item.relative_path);
+                if !key.is_empty() && !index_by_rel_path.contains_key(&key) {
+                    index_by_rel_path.insert(key, outcome.files.len());
+                    outcome.files.push(item);
+                }
+            }
+            outcome.folders_scanned = seed_state.folders_scanned;
+            outcome.skipped_unreadable_objects = seed_state.skipped_unreadable_objects;
+            outcome.warnings = seed_state.warnings;
+            stack = seed_state.pending_folders;
+            mark_stack_needs_refresh(&mut stack);
+            enumerated_any = !outcome.files.is_empty() || outcome.folders_scanned > 0;
+        } else {
+            stack = vec![PendingFolder {
+                object_id: "DEVICE".to_string(),
+                rel_path: String::new(),
+                raw_path: Vec::new(),
+                is_device_root: true,
+                needs_id_refresh: false,
+            }];
+        }
 
         while let Some(mut folder) = stack.pop() {
+            let mut pending_batch: Vec<DeviceFile> = Vec::new();
+
             if cancel_flag.load(Ordering::Relaxed) {
+                let remaining = stack_with_current(&stack, &folder);
+                let _ = flush_checkpoint_batch(
+                    &mut pending_batch,
+                    &remaining,
+                    &outcome,
+                    true,
+                    &mut on_checkpoint,
+                );
                 return Err("Scan cancelled by user".to_string());
+            }
+
+            if folder.needs_id_refresh {
+                let reopens_before = session.reopens_used;
+                let resolved =
+                    match resolve_pending_folder_with_retry(&mut session, &folder, cancel_flag) {
+                        Ok(opt_id) => opt_id,
+                        Err(err) => {
+                            let remaining = stack_with_current(&stack, &folder);
+                            let _ = flush_checkpoint_batch(
+                                &mut pending_batch,
+                                &remaining,
+                                &outcome,
+                                true,
+                                &mut on_checkpoint,
+                            );
+                            return Err(err);
+                        }
+                    };
+                if session.reopens_used > reopens_before {
+                    mark_stack_needs_refresh(&mut stack);
+                }
+                match resolved {
+                    Some(fresh_id) => {
+                        folder.object_id = fresh_id;
+                        folder.needs_id_refresh = false;
+                    }
+                    None => {
+                        let label = if folder.rel_path.is_empty() {
+                            folder.raw_path.join("/")
+                        } else {
+                            folder.rel_path.clone()
+                        };
+                        push_capped_warning(
+                            &mut outcome.warnings,
+                            format!(
+                                "Skipped previously queued folder '{}' (no longer present on device).",
+                                label
+                            ),
+                        );
+                        let _ = flush_checkpoint_batch(
+                            &mut pending_batch,
+                            &stack,
+                            &outcome,
+                            false,
+                            &mut on_checkpoint,
+                        );
+                        continue;
+                    }
+                }
             }
 
             let folder_label = if folder.rel_path.is_empty() {
@@ -397,23 +612,41 @@ where
                 folder.rel_path.clone()
             };
 
+            let reopens_before_enum = session.reopens_used;
             let mut child_ids = match enumerate_folder_children_with_retry(
                 &mut session,
                 &mut folder,
                 cancel_flag,
             ) {
-                Ok(ids) => ids,
+                Ok(ids) => {
+                    if session.reopens_used > reopens_before_enum {
+                        mark_stack_needs_refresh(&mut stack);
+                    }
+                    ids
+                }
                 Err(err) => {
-                    if folder.is_device_root || !folder.rel_path.is_empty() {
+                    if session.reopens_used > reopens_before_enum {
+                        mark_stack_needs_refresh(&mut stack);
+                    }
+                    if folder.is_device_root
+                        || !folder.rel_path.is_empty()
+                        || is_recoverable_wpd_error(&err)
+                    {
+                        let remaining = stack_with_current(&stack, &folder);
+                        let _ = flush_checkpoint_batch(
+                            &mut pending_batch,
+                            &remaining,
+                            &outcome,
+                            true,
+                            &mut on_checkpoint,
+                        );
                         return Err(err);
                     }
                     // Top-level functional objects under DEVICE (e.g. non-storage service nodes)
-                    // may reject EnumObjects; keep checking remaining root containers.
+                    // may reject EnumObjects with non-recoverable codes (e.g. E_NOTIMPL);
+                    // keep checking remaining root containers.
                     if first_root_err.is_none() {
                         first_root_err = Some(err.clone());
-                    }
-                    if is_recoverable_wpd_error(&err) {
-                        push_capped_warning(&mut outcome.warnings, err);
                     }
                     continue;
                 }
@@ -430,18 +663,50 @@ where
 
             while idx < child_ids.len() {
                 if cancel_flag.load(Ordering::Relaxed) {
+                    let remaining = stack_with_current(&stack, &folder);
+                    let _ = flush_checkpoint_batch(
+                        &mut pending_batch,
+                        &remaining,
+                        &outcome,
+                        true,
+                        &mut on_checkpoint,
+                    );
                     return Err("Scan cancelled by user".to_string());
                 }
 
                 let obj_id = child_ids[idx].clone();
                 idx += 1;
 
-                let values = match read_child_properties_with_retry(
+                let reopens_before_prop = session.reopens_used;
+                let prop_outcome = match read_child_properties_with_retry(
                     &mut session,
                     &folder_label,
                     &obj_id,
                     cancel_flag,
-                )? {
+                ) {
+                    Ok(o) => {
+                        if session.reopens_used > reopens_before_prop {
+                            mark_stack_needs_refresh(&mut stack);
+                        }
+                        o
+                    }
+                    Err(err) => {
+                        if session.reopens_used > reopens_before_prop {
+                            mark_stack_needs_refresh(&mut stack);
+                        }
+                        let remaining = stack_with_current(&stack, &folder);
+                        let _ = flush_checkpoint_batch(
+                            &mut pending_batch,
+                            &remaining,
+                            &outcome,
+                            true,
+                            &mut on_checkpoint,
+                        );
+                        return Err(err);
+                    }
+                };
+
+                let values = match prop_outcome {
                     PropReadOutcome::Values { values, reopened } => {
                         if reopened && seen_names_after_reopen.is_none() {
                             seen_names_after_reopen = Some(HashSet::new());
@@ -451,18 +716,29 @@ where
                     PropReadOutcome::StaleAfterReopen => {
                         if !re_enumerated_for_stale && !folder.rel_path.is_empty() {
                             re_enumerated_for_stale = true;
-                            if let Ok(Some(fresh_folder_id)) = find_object_id_by_path(
-                                &session.handles()?.device,
-                                &folder.rel_path,
-                                cancel_flag,
-                            ) {
+                            if let Ok(Some(fresh_folder_id)) =
+                                resolve_folder_id_with_session(&mut session, &folder, cancel_flag)
+                            {
                                 folder.object_id = fresh_folder_id;
                             }
-                            child_ids = enumerate_folder_children_with_retry(
+                            child_ids = match enumerate_folder_children_with_retry(
                                 &mut session,
                                 &mut folder,
                                 cancel_flag,
-                            )?;
+                            ) {
+                                Ok(ids) => ids,
+                                Err(err) => {
+                                    let remaining = stack_with_current(&stack, &folder);
+                                    let _ = flush_checkpoint_batch(
+                                        &mut pending_batch,
+                                        &remaining,
+                                        &outcome,
+                                        true,
+                                        &mut on_checkpoint,
+                                    );
+                                    return Err(err);
+                                }
+                            };
                             idx = 0;
                             continue;
                         }
@@ -572,10 +848,15 @@ where
                         on_progress(&next_rel_path, None);
                     }
 
+                    let mut next_raw_path = folder.raw_path.clone();
+                    next_raw_path.push(clean_name);
+
                     child_folders.push(PendingFolder {
                         object_id: obj_id,
                         rel_path: next_rel_path,
+                        raw_path: next_raw_path,
                         is_device_root: false,
+                        needs_id_refresh: false,
                     });
                 } else {
                     enumerated_any = true;
@@ -586,14 +867,33 @@ where
                         format!("{}/{}", folder.rel_path, clean_name)
                     };
 
-                    let item = DeviceFile {
-                        object_id: obj_id,
-                        relative_path: rel_path.clone(),
-                        filename: clean_name,
-                        size: file_size,
-                    };
-                    on_progress(&rel_path, Some(&item));
-                    outcome.files.push(item);
+                    let key = normalize_scan_key(&rel_path);
+                    if let Some(&existing_idx) = index_by_rel_path.get(&key) {
+                        outcome.files[existing_idx].object_id = obj_id;
+                        outcome.files[existing_idx].size = file_size;
+                    } else {
+                        let item = DeviceFile {
+                            object_id: obj_id,
+                            relative_path: rel_path.clone(),
+                            filename: clean_name,
+                            size: file_size,
+                        };
+                        on_progress(&rel_path, Some(&item));
+                        pending_batch.push(item.clone());
+                        index_by_rel_path.insert(key, outcome.files.len());
+                        outcome.files.push(item);
+
+                        if pending_batch.len() >= CHECKPOINT_FILE_BATCH_SIZE {
+                            let remaining = stack_with_current(&stack, &folder);
+                            flush_checkpoint_batch(
+                                &mut pending_batch,
+                                &remaining,
+                                &outcome,
+                                false,
+                                &mut on_checkpoint,
+                            )?;
+                        }
+                    }
                 }
             }
 
@@ -601,6 +901,18 @@ where
             for sub in child_folders.into_iter().rev() {
                 stack.push(sub);
             }
+
+            let force_top_level = folder.is_device_root
+                || folder.rel_path.is_empty()
+                || folder.rel_path.eq_ignore_ascii_case("DCIM")
+                || stack.is_empty();
+            flush_checkpoint_batch(
+                &mut pending_batch,
+                &stack,
+                &outcome,
+                force_top_level,
+                &mut on_checkpoint,
+            )?;
         }
 
         if outcome.skipped_unreadable_objects > MAX_RECORDED_WARNINGS {
@@ -622,6 +934,27 @@ where
 
         Ok(outcome)
     }
+}
+
+/// Recursively enumerates all files on a WPD device starting from `"DEVICE"`,
+/// closing each folder's enumerator before descending and recovering transient session faults.
+pub fn scan_files<F>(
+    device_pnp_id: &str,
+    device: WpdDeviceGuard,
+    cancel_flag: &AtomicBool,
+    on_progress: F,
+) -> Result<ScanFilesOutcome, String>
+where
+    F: FnMut(&str, Option<&DeviceFile>),
+{
+    scan_files_resumable(
+        device_pnp_id,
+        device,
+        cancel_flag,
+        None,
+        on_progress,
+        |_| Ok(()),
+    )
 }
 
 unsafe fn resolve_path_from_parent(
@@ -809,6 +1142,168 @@ pub fn find_object_id_by_path(
         }
 
         Ok(None)
+    }
+}
+
+/// Resolves an exact raw WPD display-name path starting from `"DEVICE"` (including storage roots
+/// such as `["Internal Storage", "DCIM", "100APPLE"]`). Distinguishes a genuinely missing folder
+/// (`Ok(None)`) from WPD/USB communication errors (`Err`).
+pub fn resolve_exact_raw_path(
+    device: &IPortableDevice,
+    raw_path: &[String],
+    cancel_flag: &AtomicBool,
+) -> Result<Option<String>, String> {
+    if raw_path.is_empty() {
+        return Ok(Some("DEVICE".to_string()));
+    }
+
+    unsafe {
+        let content = device
+            .Content()
+            .map_err(|e| format!("Failed to get device content: {}", e))?;
+        let properties = content
+            .Properties()
+            .map_err(|e| format!("Failed to get content properties: {}", e))?;
+        let lookup_keys = create_lookup_property_keys();
+
+        let mut current_id = "DEVICE".to_string();
+        for segment in raw_path {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Scan cancelled by user".to_string());
+            }
+            let child_ids =
+                match enumerate_direct_children(&content, &current_id, segment, cancel_flag) {
+                    Ok(ids) => ids,
+                    Err(EnumChildError::Cancelled) => {
+                        return Err("Scan cancelled by user".to_string());
+                    }
+                    Err(EnumChildError::Wpd(err)) => return Err(err),
+                };
+
+            let mut matched: Option<String> = None;
+            let mut fallback_match: Option<String> = None;
+
+            for child_id in child_ids {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("Scan cancelled by user".to_string());
+                }
+                let child_u16: Vec<u16> =
+                    child_id.encode_utf16().chain(std::iter::once(0)).collect();
+                let pc_child = PCWSTR(child_u16.as_ptr());
+
+                if let Ok(values) =
+                    read_object_values_with_fallback(&properties, pc_child, lookup_keys.as_ref())
+                {
+                    let clean_name = read_object_display_name(&values);
+                    if clean_name.eq_ignore_ascii_case(segment) {
+                        let content_type = values
+                            .GetGuidValue(&WPD_OBJECT_CONTENT_TYPE)
+                            .unwrap_or_default();
+                        let is_folder = content_type == WPD_CONTENT_TYPE_FOLDER
+                            || content_type == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
+                        if is_folder {
+                            matched = Some(child_id);
+                            break;
+                        } else if fallback_match.is_none() {
+                            fallback_match = Some(child_id);
+                        }
+                    }
+                }
+            }
+
+            match matched.or(fallback_match) {
+                Some(next_id) => current_id = next_id,
+                None => return Ok(None),
+            }
+        }
+
+        Ok(Some(current_id))
+    }
+}
+
+unsafe fn collect_folder_child_object_ids(
+    content: &IPortableDeviceContent,
+    properties: &IPortableDeviceProperties,
+    lookup_keys: Option<&IPortableDeviceKeyCollection>,
+    folder_id: &str,
+    label: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<HashMap<String, String>, String> {
+    let child_ids =
+        match unsafe { enumerate_direct_children(content, folder_id, label, cancel_flag) } {
+            Ok(ids) => ids,
+            Err(EnumChildError::Cancelled) => return Err("Aborted by user".to_string()),
+            Err(EnumChildError::Wpd(err)) => return Err(err),
+        };
+
+    let mut map = HashMap::with_capacity(child_ids.len());
+    for child_id in child_ids {
+        if cancel_flag.load(Ordering::Relaxed) {
+            return Err("Aborted by user".to_string());
+        }
+        let child_u16: Vec<u16> = child_id.encode_utf16().chain(std::iter::once(0)).collect();
+        let pc_child = PCWSTR(child_u16.as_ptr());
+        if let Ok(values) =
+            unsafe { read_object_values_with_fallback(properties, pc_child, lookup_keys) }
+        {
+            let content_type =
+                unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }.unwrap_or_default();
+            let is_folder = content_type == WPD_CONTENT_TYPE_FOLDER
+                || content_type == WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT;
+            if is_folder {
+                continue;
+            }
+            let clean_name = unsafe { read_object_display_name(&values) };
+            if !clean_name.is_empty() {
+                map.entry(clean_name.to_lowercase()).or_insert(child_id);
+            }
+        }
+    }
+    Ok(map)
+}
+
+/// Enumerates all direct file entries inside `folder_rel_path` (e.g. `"DCIM/100APPLE"`)
+/// returning a `lowercase_filename -> object_id` map so resumed transfers resolve stale IDs
+/// per folder in one pass rather than walking from `"DEVICE"` on every file.
+pub fn list_folder_object_ids(
+    device: &IPortableDevice,
+    folder_rel_path: &str,
+    cancel_flag: &AtomicBool,
+) -> Result<Option<HashMap<String, String>>, String> {
+    if cancel_flag.load(Ordering::Relaxed) {
+        return Err("Aborted by user".to_string());
+    }
+
+    let trimmed = folder_rel_path
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let Some(folder_id) = find_object_id_by_path(device, &trimmed, cancel_flag)? else {
+        return Ok(None);
+    };
+
+    unsafe {
+        let content = device
+            .Content()
+            .map_err(|e| format!("Failed to get device content: {}", e))?;
+        let properties = content
+            .Properties()
+            .map_err(|e| format!("Failed to get content properties: {}", e))?;
+        let lookup_keys = create_lookup_property_keys();
+        let map = collect_folder_child_object_ids(
+            &content,
+            &properties,
+            lookup_keys.as_ref(),
+            &folder_id,
+            &trimmed,
+            cancel_flag,
+        )?;
+        Ok(Some(map))
     }
 }
 

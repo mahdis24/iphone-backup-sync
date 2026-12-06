@@ -62,6 +62,27 @@ export interface ScanResult {
   scan_warnings?: string[];
 }
 
+export type ScanCheckpointStage = 'in_progress' | 'device_scan_complete';
+
+export interface ScanCheckpointInfo {
+  device_id: string;
+  device_name: string;
+  backup_dir: string;
+  stage: ScanCheckpointStage;
+  files_count: number;
+  folders_scanned: number;
+  pending_folders_count: number;
+  updated_at: number;
+}
+
+export interface CheckpointBannerState {
+  message: string;
+  hint: string | null;
+  actionLabel: string;
+  canResume: boolean;
+  variant: 'info' | 'warning';
+}
+
 export interface SyncProgressPayload {
   current_file_index: number;
   total_files: number;

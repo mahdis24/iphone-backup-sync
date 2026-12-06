@@ -1,5 +1,7 @@
 //! Backup indexing, file classification, skip-list persistence, and resilient transfer execution.
 
+mod checkpoint;
+mod keep_alive;
 mod scanner;
 mod skip_list;
 mod transfer;
@@ -10,6 +12,14 @@ use std::path::{Component, Path};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+pub use checkpoint::{
+    LoadedScanCheckpoint, ScanCheckpointInfo, ScanCheckpointStage, ScanCheckpointWriter,
+    ScanStateFile, clear_scan_checkpoint, load_scan_checkpoint_full, load_scan_checkpoint_info,
+};
+pub use keep_alive::{
+    DriveKeepAliveGuard, KEEPALIVE_FILENAME, WakeLockGuard, is_keepalive_file_name,
+    ping_backup_drive,
+};
 pub use scanner::{
     BackupIndex, diff_and_classify_files, get_lock_file_path, handle_crash_recovery,
     index_backup_directory,
@@ -19,8 +29,9 @@ pub use skip_list::{
     save_skip_list,
 };
 pub use transfer::{
-    append_troubleshooting_hint, execute_sync, is_fatal_disk_error, is_incomplete_transfer_error,
-    is_recoverable_wpd_error, should_reopen_session,
+    append_troubleshooting_hint, execute_sync, is_destination_unavailable_error,
+    is_fatal_disk_error, is_incomplete_transfer_error, is_recoverable_wpd_error,
+    should_reopen_session,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

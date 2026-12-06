@@ -13,7 +13,10 @@ use windows::Win32::System::Com::*;
 use windows::core::{PCWSTR, PWSTR};
 
 pub use discovery::{get_connected_devices, is_mass_storage_pnp_id};
-pub use scan::{ScanFilesOutcome, find_object_id_by_path, scan_files};
+pub use scan::{
+    PendingFolder, ScanCheckpointUpdate, ScanFilesOutcome, ScanResumeSeed, find_object_id_by_path,
+    list_folder_object_ids, scan_files, scan_files_resumable,
+};
 pub use transfer::stream_file_to_disk;
 
 /// High-level classification of a Windows Portable Device for sorting and selection.
@@ -218,7 +221,7 @@ pub(super) unsafe fn read_object_display_name(values: &IPortableDeviceValues) ->
 }
 
 /// Returns `true` when a WPD/MTP error may stem from a stale object ID,
-/// wedged MTP session, or transient device communication fault.
+/// wedged MTP session, USB disconnect, or transient device communication fault.
 pub fn is_recoverable_wpd_error(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("0x8007065d")
@@ -228,6 +231,10 @@ pub fn is_recoverable_wpd_error(err: &str) -> bool {
         || lower.contains("0x800700aa")
         || lower.contains("0x80070079")
         || lower.contains("0x80070490")
+        || lower.contains("0x8007048f")
+        || lower.contains("0x80070037")
+        || lower.contains("0x80070016")
+        || lower.contains("0x800703e3")
         || lower.contains("0x802a0001")
         || lower.contains("failed to get device content")
         || lower.contains("failed to get iportabledeviceresources")

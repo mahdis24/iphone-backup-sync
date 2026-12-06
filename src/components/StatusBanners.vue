@@ -1,11 +1,17 @@
 <script setup lang="ts">
-import type { DeviceInfo } from '../types'
+import type { CheckpointBannerState, DeviceInfo } from '../types'
 
 defineProps<{
   selectedDevice: DeviceInfo | null
+  checkpointBanner: CheckpointBannerState | null
   syncError: string | null
   syncWarning: string | null
   syncNotice: string | null
+}>()
+
+const emit = defineEmits<{
+  (e: 'resume-scan'): void
+  (e: 'discard-checkpoint'): void
 }>()
 </script>
 
@@ -32,6 +38,54 @@ defineProps<{
       not an iPhone. Choose your iPhone in the Source selector above unless you
       intentionally want to scan this drive.
     </span>
+  </div>
+
+  <div
+    v-if="checkpointBanner"
+    role="status"
+    class="alert alert-checkpoint"
+    :class="
+      checkpointBanner.variant === 'warning' ? 'alert-warning' : 'alert-info'
+    ">
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      stroke="currentColor"
+      stroke-width="2"
+      fill="none">
+      <polyline points="23 4 23 10 17 10"></polyline>
+      <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
+    </svg>
+    <div class="checkpoint-body">
+      <div class="checkpoint-text">
+        <span>{{ checkpointBanner.message }}</span>
+        <span v-if="checkpointBanner.hint" class="checkpoint-hint">
+          {{ checkpointBanner.hint }}
+        </span>
+      </div>
+      <div class="checkpoint-actions">
+        <button
+          type="button"
+          class="btn btn-sm"
+          :class="
+            checkpointBanner.variant === 'warning' ?
+              'btn-warning'
+            : 'btn-primary'
+          "
+          :disabled="!checkpointBanner.canResume"
+          @click="emit('resume-scan')">
+          {{ checkpointBanner.actionLabel }}
+        </button>
+        <button
+          type="button"
+          class="btn btn-secondary btn-sm"
+          @click="emit('discard-checkpoint')">
+          Discard
+        </button>
+      </div>
+    </div>
   </div>
 
   <div v-if="syncError" role="alert" class="alert alert-error">
@@ -119,5 +173,37 @@ defineProps<{
 
 .alert-multiline {
   white-space: pre-line;
+}
+
+.alert-checkpoint svg {
+  flex-shrink: 0;
+}
+
+.checkpoint-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.checkpoint-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.checkpoint-hint {
+  font-size: 0.78rem;
+  opacity: 0.85;
+}
+
+.checkpoint-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 </style>

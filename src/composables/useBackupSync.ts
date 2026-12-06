@@ -3,8 +3,10 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import type {
+  CheckpointBannerState,
   DeviceInfo,
   FileClassification,
+  ScanCheckpointInfo,
   ScanProgressPayload,
   ScanResult,
   ScanSummary,
@@ -15,6 +17,7 @@ import { getErrorMessage, normalizeSkipKey } from '../utils/format'
 
 const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
 const STORAGE_KEY_LAST_SCAN_COUNTS = 'iphone_backup_sync_last_scan_counts'
+const STORAGE_KEY_KEEP_DRIVE_AWAKE = 'iphone_backup_sync_keep_drive_awake'
 
 function loadSavedBackupPath(): string | null {
   try {
@@ -25,6 +28,18 @@ function loadSavedBackupPath(): string | null {
     return val && val.trim() ? val.trim() : null
   } catch {
     return null
+  }
+}
+
+function loadSavedKeepDriveAwake(): boolean {
+  try {
+    const val =
+      typeof window !== 'undefined' ?
+        localStorage.getItem(STORAGE_KEY_KEEP_DRIVE_AWAKE)
+      : null
+    return val !== 'false'
+  } catch {
+    return true
   }
 }
 
@@ -82,12 +97,25 @@ export interface UseBackupSyncOptions {
  */
 export function useBackupSync(options: UseBackupSyncOptions) {
   const backupPath = ref<string>(loadSavedBackupPath() || 'C:\\iPhoneBackup')
+  const keepDriveAwake = ref<boolean>(loadSavedKeepDriveAwake())
   const lastScannedBackupDir = ref<string | null>(null)
+  const lastLoadedDeviceId = ref<string | null>(null)
+  const scanCheckpoint = ref<ScanCheckpointInfo | null>(null)
 
   watch(backupPath, (val) => {
     try {
       if (typeof window !== 'undefined' && val) {
         localStorage.setItem(STORAGE_KEY_BACKUP_PATH, val)
+      }
+    } catch {
+      // Ignore storage errors in restricted webview contexts
+    }
+  })
+
+  watch(keepDriveAwake, (val) => {
+    try {
+      if (typeof window !== 'undefined') {
+        localStorage.setItem(STORAGE_KEY_KEEP_DRIVE_AWAKE, String(val))
       }
     } catch {
       // Ignore storage errors in restricted webview contexts
@@ -120,6 +148,81 @@ export function useBackupSync(options: UseBackupSyncOptions) {
   let batchErrorCount = 0
 
   const isBusy = computed(() => isScanning.value || isSyncing.value)
+
+  const checkpointBanner = computed<CheckpointBannerState | null>(() => {
+    if (isScanning.value || isSyncing.value || !scanCheckpoint.value) {
+      return null
+    }
+    const cp = scanCheckpoint.value
+    const deviceLabel = cp.device_name || 'your iPhone'
+    const countLabel = cp.files_count.toLocaleString()
+    const currentDevice = options.selectedDevice.value
+    const matchesSelected = currentDevice?.id === cp.device_id
+
+    if (cp.stage === 'in_progress') {
+      return {
+        message: `Interrupted scan saved for "${deviceLabel}" (${countLabel} files found, ${cp.pending_folders_count.toLocaleString()} folders remaining).`,
+        hint:
+          matchesSelected ? null : (
+            `Connect and select "${deviceLabel}" in Source above to resume.`
+          ),
+        actionLabel: 'Resume Scan',
+        canResume: matchesSelected,
+        variant: 'warning'
+      }
+    }
+
+    if (
+      scannedFiles.value.length > 0 &&
+      lastLoadedDeviceId.value === cp.device_id
+    ) {
+      return null
+    }
+
+    const canLoadCompleted = currentDevice === null || matchesSelected
+    const mismatchHint =
+      currentDevice !== null && !matchesSelected ?
+        `Select "${deviceLabel}" in Source above to load this scan.`
+      : null
+
+    if (syncError.value) {
+      return {
+        message: `iPhone scan finished (${countLabel} files saved), but checking the backup folder failed. Fix your backup drive and retry without re-scanning your iPhone.`,
+        hint: mismatchHint,
+        actionLabel: 'Retry Backup Check',
+        canResume: canLoadCompleted,
+        variant: 'warning'
+      }
+    }
+
+    return {
+      message: `Saved scan available for "${deviceLabel}" (${countLabel} files). Load and check your backup folder without re-scanning your iPhone.`,
+      hint: mismatchHint,
+      actionLabel: 'Load & Check Backup',
+      canResume: canLoadCompleted,
+      variant: 'info'
+    }
+  })
+
+  async function refreshScanCheckpoint() {
+    try {
+      scanCheckpoint.value = await invoke<ScanCheckpointInfo | null>(
+        'get_scan_checkpoint'
+      )
+    } catch (err: unknown) {
+      console.warn('Failed to load scan checkpoint:', err)
+    }
+  }
+
+  async function discardScanCheckpoint() {
+    if (isBusy.value) return
+    try {
+      await invoke('discard_scan_checkpoint')
+      scanCheckpoint.value = null
+    } catch (err: unknown) {
+      syncError.value = getErrorMessage(err, 'Failed to discard saved scan')
+    }
+  }
 
   function scheduleFilesVersionBump() {
     if (versionBumpTimer !== null) return
@@ -274,18 +377,30 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     prevId: string | null,
     manual: boolean
   ) {
-    // Clear previous device scan results so stale object IDs cannot be synced
-    // against a newly selected device.
+    // Keep loaded scan results intact if the active device momentarily disconnects
+    // and refreshes to null; clear only when switching to a different physical device.
+    if (nextDevice === null) {
+      return
+    }
+    const switchedToDifferentDevice =
+      (lastLoadedDeviceId.value !== null &&
+        nextDevice.id !== lastLoadedDeviceId.value) ||
+      (prevId !== null && nextDevice.id !== prevId)
+    if (!switchedToDifferentDevice) {
+      return
+    }
+
     scannedFiles.value = []
     scannedFileIndexByPath = new Map()
     scannedFileIndexByLowerPath = new Map()
     lastScannedBackupDir.value = null
+    lastLoadedDeviceId.value = null
     summary.value = createEmptySummary()
     currentProgress.value = null
     syncError.value = null
     syncWarning.value = null
     syncNotice.value =
-      manual && nextDevice && prevId !== null ?
+      manual ?
         `Switched source device to "${nextDevice.name}". Run a scan to inspect its files.`
       : null
     options.onResetView()
@@ -308,39 +423,84 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     }
   }
 
-  async function scanDevice() {
+  async function scanDevice(resume = false) {
     if (isScanning.value || isSyncing.value) return
-    const device = options.selectedDevice.value
-    if (!device) {
-      alert(
-        options.deviceCount.value > 0 ?
-          'No iPhone was detected automatically. Connect and unlock your iPhone and click Refresh, or select a source device from the top bar first.'
-        : 'Please connect your iPhone and click Refresh Devices first.'
-      )
-      return
+    const selected = options.selectedDevice.value
+    const cp = scanCheckpoint.value
+
+    let targetDeviceId = selected?.id ?? ''
+    let targetDeviceName = selected?.name ?? ''
+
+    if (resume && cp) {
+      if (cp.stage === 'in_progress') {
+        if (!selected || selected.id !== cp.device_id) {
+          alert(
+            `Please connect and select "${cp.device_name || 'the original device'}" to resume its interrupted scan.`
+          )
+          return
+        }
+      } else {
+        if (selected && selected.id !== cp.device_id) {
+          alert(
+            `Saved scan belongs to "${cp.device_name || cp.device_id}". Select that device or discard the saved scan.`
+          )
+          return
+        }
+        targetDeviceId = selected?.id ?? cp.device_id
+        targetDeviceName = selected?.name ?? cp.device_name
+      }
+    } else {
+      if (!selected) {
+        alert(
+          options.deviceCount.value > 0 ?
+            'No iPhone was detected automatically. Connect and unlock your iPhone and click Refresh, or select a source device from the top bar first.'
+          : 'Please connect your iPhone and click Refresh Devices first.'
+        )
+        return
+      }
+      if (
+        selected.is_mass_storage &&
+        !confirm(
+          `"${selected.name}" was detected as a storage drive rather than an iPhone.\n\nAre you sure you want to scan this drive as the source device?`
+        )
+      ) {
+        return
+      }
+      if (
+        cp &&
+        cp.stage === 'in_progress' &&
+        cp.device_id === selected.id &&
+        cp.files_count > 0 &&
+        !confirm(
+          `An interrupted scan with ${cp.files_count.toLocaleString()} files is saved for "${selected.name}".\n\nStart a fresh scan and discard the saved progress? (Click Cancel to keep it and use Resume Scan instead.)`
+        )
+      ) {
+        return
+      }
     }
-    if (
-      device.is_mass_storage &&
-      !confirm(
-        `"${device.name}" was detected as a storage drive rather than an iPhone.\n\nAre you sure you want to scan this drive as the source device?`
-      )
-    ) {
-      return
-    }
+
     const trimmedBackupDir = backupPath.value.trim()
     if (!trimmedBackupDir) {
       alert('Please specify a backup directory.')
       return
     }
 
+    const isBackupOnlyReload =
+      resume && cp?.stage === 'device_scan_complete' && cp.device_id === targetDeviceId
+
     isScanning.value = true
     isCancellingScan.value = false
     scanProgress.value = {
-      stage: 'connecting',
-      message: `Opening session with ${device.name}...`,
+      stage: isBackupOnlyReload ? 'indexing' : 'connecting',
+      message:
+        isBackupOnlyReload ?
+          'Loading saved device scan and indexing local backup directory...'
+        : resume ?
+          `Resuming session with ${targetDeviceName}...`
+        : `Opening session with ${targetDeviceName}...`,
       current: 0,
       total: 0,
-      percent: 5
+      percent: isBackupOnlyReload ? 35 : 5
     }
     syncNotice.value = null
     syncWarning.value = null
@@ -348,11 +508,15 @@ export function useBackupSync(options: UseBackupSyncOptions) {
 
     try {
       const result = await invoke<ScanResult>('scan_device', {
-        deviceId: device.id,
-        backupDir: trimmedBackupDir
+        deviceId: targetDeviceId,
+        deviceName: targetDeviceName,
+        backupDir: trimmedBackupDir,
+        resume,
+        keepDriveAwake: keepDriveAwake.value
       })
       scannedFiles.value = result.files
       lastScannedBackupDir.value = trimmedBackupDir
+      lastLoadedDeviceId.value = targetDeviceId
       rebuildScannedFileIndex(result.files)
       options.onResetView()
       flushFilesVersionBump()
@@ -378,7 +542,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       }
 
       const prevCounts = loadLastScanCounts()
-      const prevCount = prevCounts[device.id]
+      const prevCount = prevCounts[targetDeviceId]
       const hasPrevDrop =
         typeof prevCount === 'number' &&
         prevCount >= 500 &&
@@ -398,12 +562,12 @@ export function useBackupSync(options: UseBackupSyncOptions) {
           )
         }
         warnings.push(
-          `Only ${result.files.length.toLocaleString()} files were discovered on "${device.name}" (${baselineParts.join(', ')}). On large libraries, iOS MTP can expose a partial folder list if the phone locked, Photos/iCloud is busy, or the USB session stalled. Keep your iPhone unlocked on the home screen, use a direct USB port, and re-scan.`
+          `Only ${result.files.length.toLocaleString()} files were discovered on "${targetDeviceName}" (${baselineParts.join(', ')}). On large libraries, iOS MTP can expose a partial folder list if the phone locked, Photos/iCloud is busy, or the USB session stalled. Keep your iPhone unlocked on the home screen, use a direct USB port, and re-scan.`
         )
       }
 
       if (!hasPrevDrop && result.files.length > 0) {
-        saveLastScanCount(device.id, result.files.length)
+        saveLastScanCount(targetDeviceId, result.files.length)
       }
 
       syncWarning.value = warnings.length > 0 ? warnings.join('\n') : null
@@ -431,7 +595,12 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       isScanning.value = false
       isCancellingScan.value = false
       scanProgress.value = null
+      await refreshScanCheckpoint()
     }
+  }
+
+  async function resumeScan() {
+    await scanDevice(true)
   }
 
   async function cancelScan() {
@@ -490,7 +659,8 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       await invoke('start_sync', {
         deviceId: device.id,
         backupDir: trimmedBackupDir,
-        files
+        files,
+        keepDriveAwake: keepDriveAwake.value
       })
     } catch (err: unknown) {
       syncError.value = getErrorMessage(err, fallbackError)
@@ -659,7 +829,9 @@ export function useBackupSync(options: UseBackupSyncOptions) {
           if (abortErr && !abortErr.toLowerCase().includes('stopped by user')) {
             syncError.value = abortErr
             syncNotice.value =
-              'Synchronization aborted due to an error. Incomplete files were removed.'
+              abortErr.toLowerCase().includes('resume') ?
+                'Synchronization paused. Incomplete temporary files were cleaned up; click Start Sync to resume.'
+              : 'Synchronization aborted due to an error. Incomplete files were removed.'
           } else {
             syncNotice.value =
               'Sync stopped by user. Incomplete files were removed.'
@@ -704,6 +876,8 @@ export function useBackupSync(options: UseBackupSyncOptions) {
 
   return {
     backupPath,
+    keepDriveAwake,
+    checkpointBanner,
     isScanning,
     isCancellingScan,
     scanProgress,
@@ -724,8 +898,11 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     flushFilesVersionBump,
     flushPendingVersionBump,
     resetForDeviceChange,
+    refreshScanCheckpoint,
+    discardScanCheckpoint,
     browseBackupDir,
     scanDevice,
+    resumeScan,
     cancelScan,
     startSync,
     syncThisFile,

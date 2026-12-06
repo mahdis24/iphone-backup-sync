@@ -8,8 +8,10 @@ use crate::wpd::DeviceFile;
 
 use super::{
     BackupFileInfo, CopyingLockInfo, FileClassification, ScanResult, ScanSummary, ScannedFile,
-    get_new_variant_rel_path, load_skip_list, normalize_rel_path, remove_part_file,
+    get_new_variant_rel_path, is_keepalive_file_name, load_skip_list, normalize_rel_path,
+    remove_part_file,
 };
+use crate::wpd::sleep_interruptible;
 
 pub fn get_lock_file_path(storage_dir: &Path) -> PathBuf {
     storage_dir.join("current_copying.tmp")
@@ -45,6 +47,19 @@ pub struct BackupIndex {
     pub read_errors: usize,
 }
 
+const MAX_BACKUP_INDEX_ROOT_ATTEMPTS: usize = 3;
+const BACKUP_INDEX_RETRY_DELAY_MS: u64 = 1500;
+
+fn is_transient_backup_root_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("os error 21")
+        || lower.contains("os error 1167")
+        || lower.contains("os error 1117")
+        || lower.contains("os error 121")
+        || lower.contains("not ready")
+        || lower.contains("semaphore timeout")
+}
+
 pub fn index_backup_directory<F>(
     backup_dir: &Path,
     cancel_flag: &AtomicBool,
@@ -53,80 +68,109 @@ pub fn index_backup_directory<F>(
 where
     F: FnMut(usize),
 {
-    let mut map = HashMap::new();
-    if !backup_dir.exists() {
-        return Ok(BackupIndex {
-            entries: map,
-            dir_exists: false,
-            read_errors: 0,
-        });
-    }
-    if !backup_dir.is_dir() {
-        return Err(format!(
-            "Backup path '{}' exists but is not a directory.",
-            backup_dir.display()
-        ));
-    }
-
-    let mut count = 0;
-    let mut read_errors = 0;
-    for entry_res in WalkDir::new(backup_dir) {
+    for attempt in 0..MAX_BACKUP_INDEX_ROOT_ATTEMPTS {
         if cancel_flag.load(Ordering::Relaxed) {
             return Err("Scan cancelled by user".to_string());
         }
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) => {
-                if e.depth() == 0 {
-                    return Err(format!(
-                        "Failed to access backup directory '{}': {}",
-                        backup_dir.display(),
-                        e
-                    ));
-                }
-                read_errors += 1;
-                continue;
-            }
-        };
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(backup_dir) else {
-            read_errors += 1;
-            continue;
-        };
-        let meta = match entry.metadata() {
-            Ok(m) => m,
-            Err(_) => {
-                read_errors += 1;
-                continue;
-            }
-        };
-        let norm = normalize_rel_path(&rel.to_string_lossy());
-        // Ignore incomplete .part fragments
-        if norm.to_ascii_lowercase().ends_with(".part") {
-            continue;
-        }
-        let lower = norm.to_lowercase();
-        map.insert(
-            lower,
-            BackupFileInfo {
-                actual_relative_path: norm,
-                size: meta.len(),
-            },
-        );
-        count += 1;
-        if count % 200 == 0 {
-            on_progress(count);
-        }
-    }
-    on_progress(count);
 
-    Ok(BackupIndex {
-        entries: map,
-        dir_exists: true,
-        read_errors,
-    })
+        if !backup_dir.exists() {
+            return Ok(BackupIndex {
+                entries: HashMap::new(),
+                dir_exists: false,
+                read_errors: 0,
+            });
+        }
+        if !backup_dir.is_dir() {
+            return Err(format!(
+                "Backup path '{}' exists but is not a directory.",
+                backup_dir.display()
+            ));
+        }
+
+        let mut map = HashMap::new();
+        let mut count = 0;
+        let mut read_errors = 0;
+        let mut root_err: Option<String> = None;
+
+        for entry_res in WalkDir::new(backup_dir) {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Scan cancelled by user".to_string());
+            }
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => {
+                    if e.depth() == 0 {
+                        root_err = Some(format!(
+                            "Failed to access backup directory '{}': {}",
+                            backup_dir.display(),
+                            e
+                        ));
+                        break;
+                    }
+                    read_errors += 1;
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if let Some(name) = entry.file_name().to_str()
+                && is_keepalive_file_name(name)
+            {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(backup_dir) else {
+                read_errors += 1;
+                continue;
+            };
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                Err(_) => {
+                    read_errors += 1;
+                    continue;
+                }
+            };
+            let norm = normalize_rel_path(&rel.to_string_lossy());
+            // Ignore incomplete .part fragments
+            if norm.to_ascii_lowercase().ends_with(".part") {
+                continue;
+            }
+            let lower = norm.to_lowercase();
+            map.insert(
+                lower,
+                BackupFileInfo {
+                    actual_relative_path: norm,
+                    size: meta.len(),
+                },
+            );
+            count += 1;
+            if count % 200 == 0 {
+                on_progress(count);
+            }
+        }
+
+        if let Some(err) = root_err {
+            if attempt + 1 < MAX_BACKUP_INDEX_ROOT_ATTEMPTS && is_transient_backup_root_error(&err)
+            {
+                sleep_interruptible(BACKUP_INDEX_RETRY_DELAY_MS, cancel_flag, None);
+                continue;
+            }
+            return Err(err);
+        }
+
+        on_progress(count);
+
+        return Ok(BackupIndex {
+            entries: map,
+            dir_exists: true,
+            read_errors,
+        });
+    }
+
+    Err(format!(
+        "Failed to access backup directory '{}'.",
+        backup_dir.display()
+    ))
 }
 
 pub fn diff_and_classify_files<F>(
@@ -393,8 +437,10 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         let photo_path = nested.join("IMG_0001.JPG");
         let part_path = nested.join("IMG_0002.JPG.part");
+        let keepalive_path = base_dir.join(super::super::KEEPALIVE_FILENAME);
         fs::write(&photo_path, b"hello").unwrap();
         fs::write(&part_path, b"partial").unwrap();
+        fs::write(&keepalive_path, b"12345").unwrap();
 
         let file_err = index_backup_directory(&photo_path, &cancel, |_| {});
         assert!(file_err.is_err());

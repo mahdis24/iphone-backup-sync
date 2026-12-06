@@ -57,6 +57,8 @@ let appendSkipEntry: (path: string) => void = () => {}
 
 const {
   backupPath,
+  keepDriveAwake,
+  checkpointBanner,
   isScanning,
   isCancellingScan,
   scanProgress,
@@ -77,8 +79,11 @@ const {
   flushFilesVersionBump,
   flushPendingVersionBump,
   resetForDeviceChange,
+  refreshScanCheckpoint,
+  discardScanCheckpoint,
   browseBackupDir,
   scanDevice,
+  resumeScan,
   cancelScan,
   startSync,
   syncThisFile,
@@ -299,6 +304,7 @@ onMounted(async () => {
 
   await refreshDevices()
   await refreshSkipList()
+  await refreshScanCheckpoint()
 })
 
 onUnmounted(() => {
@@ -331,6 +337,7 @@ onUnmounted(() => {
     <main class="main-container">
       <ControlBar
         v-model:backup-path="backupPath"
+        v-model:keep-drive-awake="keepDriveAwake"
         :has-selected-device="selectedDevice !== null"
         :is-scanning="isScanning"
         :is-cancelling-scan="isCancellingScan"
@@ -339,7 +346,7 @@ onUnmounted(() => {
         :pending-count="pendingCount"
         :scan-button-label="scanButtonLabel"
         @browse="browseBackupDir"
-        @scan="scanDevice"
+        @scan="scanDevice(false)"
         @cancel-scan="cancelScan"
         @start-sync="startSync"
         @skip-current="skipCurrentFile"
@@ -354,9 +361,12 @@ onUnmounted(() => {
 
       <StatusBanners
         :selected-device="selectedDevice"
+        :checkpoint-banner="checkpointBanner"
         :sync-error="syncError"
         :sync-warning="syncWarning"
-        :sync-notice="syncNotice" />
+        :sync-notice="syncNotice"
+        @resume-scan="resumeScan"
+        @discard-checkpoint="discardScanCheckpoint" />
 
       <SyncProgressCard
         v-if="

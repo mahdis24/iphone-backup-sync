@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::sync::{
-    FileClassification, ScanProgressPayload, ScanResult, ScannedFile, SyncController,
-    SyncProgressPayload,
+    DriveKeepAliveGuard, FileClassification, ScanCheckpointInfo, ScanCheckpointStage,
+    ScanCheckpointWriter, ScanProgressPayload, ScanResult, ScannedFile, SyncController,
+    SyncProgressPayload, WakeLockGuard, clear_scan_checkpoint, load_scan_checkpoint_full,
+    load_scan_checkpoint_info,
 };
-use crate::wpd::DeviceInfo;
+use crate::wpd::{DeviceInfo, ScanFilesOutcome, ScanResumeSeed};
 
 /// Shared application state managed by Tauri.
 pub struct AppState {
@@ -92,13 +94,146 @@ async fn get_devices() -> Result<Vec<DeviceInfo>, String> {
         .map_err(|e| format!("Task join error: {}", e))?
 }
 
-/// Scans the selected device recursively and computes diff classification against the backup folder.
+#[allow(clippy::too_many_arguments)]
+fn run_device_scan_phase(
+    app_handle: &AppHandle,
+    device_id: &str,
+    cancel_scan_flag: &AtomicBool,
+    seed: Option<ScanResumeSeed>,
+    mut writer: ScanCheckpointWriter,
+) -> Result<ScanFilesOutcome, String> {
+    let initial_count = seed.as_ref().map_or(0, |s| s.files.len());
+    let connect_msg = if initial_count > 0 {
+        format!(
+            "Reopening session with device (resuming from {} files)...",
+            initial_count
+        )
+    } else {
+        "Opening session with device...".to_string()
+    };
+
+    let _ = app_handle.emit(
+        "scan-progress",
+        ScanProgressPayload {
+            stage: "connecting".to_string(),
+            message: connect_msg,
+            current: initial_count,
+            total: 0,
+            percent: 5,
+        },
+    );
+
+    let device_guard = wpd::open_device(device_id)?;
+
+    if cancel_scan_flag.load(Ordering::Relaxed) {
+        return Err("Scan cancelled by user".to_string());
+    }
+
+    let _ = app_handle.emit(
+        "scan-progress",
+        ScanProgressPayload {
+            stage: "enumerating".to_string(),
+            message: if initial_count > 0 {
+                format!(
+                    "Resuming device media scan ({} files already saved)...",
+                    initial_count
+                )
+            } else {
+                "Scanning device media storage...".to_string()
+            },
+            current: initial_count,
+            total: 0,
+            percent: 10,
+        },
+    );
+
+    let mut count = initial_count;
+    let mut last_emit = std::time::Instant::now();
+
+    let scan_outcome = wpd::scan_files_resumable(
+        device_id,
+        device_guard,
+        cancel_scan_flag,
+        seed,
+        |folder_or_path, maybe_file| {
+            if maybe_file.is_some() {
+                count += 1;
+            }
+            if last_emit.elapsed().as_millis() >= 60 || count.is_multiple_of(20) {
+                last_emit = std::time::Instant::now();
+                let msg = match maybe_file {
+                    Some(_) => format!("Scanning device media... ({} files found)", count),
+                    None => format!(
+                        "Scanning folder: {} ({} files found)",
+                        folder_or_path, count
+                    ),
+                };
+                let pct = 10u8
+                    .saturating_add(std::cmp::min(25, (count as f64 / 150.0).round() as u8))
+                    .min(35);
+                let _ = app_handle.emit(
+                    "scan-progress",
+                    ScanProgressPayload {
+                        stage: "enumerating".to_string(),
+                        message: msg,
+                        current: count,
+                        total: 0,
+                        percent: pct,
+                    },
+                );
+            }
+        },
+        |update| {
+            if !update.new_files.is_empty() {
+                writer.append_files(update.new_files)?;
+            }
+            writer.commit_progress(
+                update.pending_folders,
+                update.folders_scanned,
+                update.skipped_unreadable_objects,
+                update.warnings,
+                update.force_save,
+            )
+        },
+    )?;
+
+    writer.mark_device_scan_complete(
+        scan_outcome.folders_scanned,
+        scan_outcome.skipped_unreadable_objects,
+        &scan_outcome.warnings,
+    )?;
+
+    Ok(scan_outcome)
+}
+
+/// Returns metadata for an existing scan checkpoint if one is present on disk.
+#[tauri::command]
+fn get_scan_checkpoint(app: AppHandle) -> Result<Option<ScanCheckpointInfo>, String> {
+    let storage_dir = get_storage_dir(&app);
+    Ok(load_scan_checkpoint_info(&storage_dir))
+}
+
+/// Clears any persisted scan checkpoint from disk.
+#[tauri::command]
+fn discard_scan_checkpoint(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.is_scanning.load(Ordering::Acquire) {
+        return Err("Cannot discard scan checkpoint while a scan is in progress".to_string());
+    }
+    let storage_dir = get_storage_dir(&app);
+    clear_scan_checkpoint(&storage_dir)
+}
+
+/// Scans the selected device recursively (or resumes a saved checkpoint) and computes diff
+/// classification against the backup folder.
 #[tauri::command]
 async fn scan_device(
     app: AppHandle,
     state: State<'_, AppState>,
     device_id: String,
+    device_name: Option<String>,
     backup_dir: String,
+    resume: Option<bool>,
+    keep_drive_awake: Option<bool>,
 ) -> Result<ScanResult, String> {
     if device_id.trim().is_empty() {
         return Err("No device selected".to_string());
@@ -127,77 +262,81 @@ async fn scan_device(
     };
     let cancel_scan_flag = state.cancel_scan_flag.clone();
     let storage_dir = get_storage_dir(&app);
-    let backup_path = PathBuf::from(backup_dir.trim());
+    let trimmed_backup_dir = backup_dir.trim().to_string();
+    let backup_path = PathBuf::from(&trimmed_backup_dir);
+    let dev_name = device_name.unwrap_or_default();
+    let resume_mode = resume.unwrap_or(false);
+    let keep_awake = keep_drive_awake.unwrap_or(true);
     let app_handle = app.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let _scan_guard = scan_guard;
         let _com = wpd::ComGuard::new();
+        let _wake_lock = WakeLockGuard::acquire(keep_awake);
+        let _drive_keepalive = DriveKeepAliveGuard::start(backup_path.clone(), keep_awake);
 
-        let _ = app_handle.emit(
-            "scan-progress",
-            ScanProgressPayload {
-                stage: "connecting".to_string(),
-                message: "Opening session with device...".to_string(),
-                current: 0,
-                total: 0,
-                percent: 5,
-            },
-        );
-
-        let device_guard = wpd::open_device(&device_id)?;
-
-        if cancel_scan_flag.load(Ordering::Relaxed) {
-            return Err("Scan cancelled by user".to_string());
-        }
-
-        let _ = app_handle.emit(
-            "scan-progress",
-            ScanProgressPayload {
-                stage: "enumerating".to_string(),
-                message: "Scanning device media storage...".to_string(),
-                current: 0,
-                total: 0,
-                percent: 10,
-            },
-        );
-
-        let mut count = 0;
-        let mut last_emit = std::time::Instant::now();
-
-        let scan_outcome = wpd::scan_files(
-            &device_id,
-            device_guard,
-            &cancel_scan_flag,
-            |folder_or_path, maybe_file| {
-                if maybe_file.is_some() {
-                    count += 1;
+        let scan_outcome = if resume_mode {
+            match load_scan_checkpoint_full(&storage_dir)? {
+                Some(loaded) => {
+                    if loaded.state.device_id != device_id {
+                        return Err(format!(
+                            "Saved scan checkpoint belongs to \"{}\" rather than the selected device. Start a fresh scan or select the original device.",
+                            if loaded.state.device_name.is_empty() {
+                                &loaded.state.device_id
+                            } else {
+                                &loaded.state.device_name
+                            }
+                        ));
+                    }
+                    if loaded.state.stage == ScanCheckpointStage::DeviceScanComplete {
+                        ScanFilesOutcome {
+                            files: loaded.files,
+                            folders_scanned: loaded.state.folders_scanned,
+                            skipped_unreadable_objects: loaded.state.skipped_unreadable_objects,
+                            warnings: loaded.state.warnings,
+                        }
+                    } else {
+                        let seed = ScanResumeSeed {
+                            files: loaded.files.clone(),
+                            pending_folders: loaded.state.pending_folders.clone(),
+                            folders_scanned: loaded.state.folders_scanned,
+                            skipped_unreadable_objects: loaded.state.skipped_unreadable_objects,
+                            warnings: loaded.state.warnings.clone(),
+                        };
+                        let writer = ScanCheckpointWriter::from_loaded(
+                            &storage_dir,
+                            loaded,
+                            &dev_name,
+                            &trimmed_backup_dir,
+                        )?;
+                        run_device_scan_phase(
+                            &app_handle,
+                            &device_id,
+                            &cancel_scan_flag,
+                            Some(seed),
+                            writer,
+                        )?
+                    }
                 }
-                if last_emit.elapsed().as_millis() >= 60 || count % 20 == 0 {
-                    last_emit = std::time::Instant::now();
-                    let msg = match maybe_file {
-                        Some(_) => format!("Scanning device media... ({} files found)", count),
-                        None => format!(
-                            "Scanning folder: {} ({} files found)",
-                            folder_or_path, count
-                        ),
-                    };
-                    let pct = 10u8
-                        .saturating_add(std::cmp::min(25, (count as f64 / 150.0).round() as u8))
-                        .min(35);
-                    let _ = app_handle.emit(
-                        "scan-progress",
-                        ScanProgressPayload {
-                            stage: "enumerating".to_string(),
-                            message: msg,
-                            current: count,
-                            total: 0,
-                            percent: pct,
-                        },
-                    );
+                None => {
+                    let writer = ScanCheckpointWriter::new_fresh(
+                        &storage_dir,
+                        &device_id,
+                        &dev_name,
+                        &trimmed_backup_dir,
+                    )?;
+                    run_device_scan_phase(&app_handle, &device_id, &cancel_scan_flag, None, writer)?
                 }
-            },
-        )?;
+            }
+        } else {
+            let writer = ScanCheckpointWriter::new_fresh(
+                &storage_dir,
+                &device_id,
+                &dev_name,
+                &trimmed_backup_dir,
+            )?;
+            run_device_scan_phase(&app_handle, &device_id, &cancel_scan_flag, None, writer)?
+        };
 
         if cancel_scan_flag.load(Ordering::Relaxed) {
             return Err("Scan cancelled by user".to_string());
@@ -320,6 +459,7 @@ async fn start_sync(
     device_id: String,
     backup_dir: String,
     files: Vec<ScannedFile>,
+    keep_drive_awake: Option<bool>,
 ) -> Result<(), String> {
     if device_id.trim().is_empty() {
         return Err("No device selected".to_string());
@@ -370,6 +510,7 @@ async fn start_sync(
     };
     let storage_dir = get_storage_dir(&app);
     let backup_path = PathBuf::from(backup_dir.trim());
+    let keep_awake = keep_drive_awake.unwrap_or(true);
     let app_handle = app.clone();
     let total_files = pending_files.len();
     let sync_guard = SyncTaskGuard {
@@ -382,6 +523,8 @@ async fn start_sync(
     tokio::task::spawn_blocking(move || {
         let mut sync_guard = sync_guard;
         let _com = wpd::ComGuard::new();
+        let _wake_lock = WakeLockGuard::acquire(keep_awake);
+        let _drive_keepalive = DriveKeepAliveGuard::start(backup_path.clone(), keep_awake);
         let result = sync::execute_sync(
             &device_id,
             &backup_path,
@@ -496,6 +639,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             get_devices,
+            get_scan_checkpoint,
+            discard_scan_checkpoint,
             scan_device,
             cancel_scan,
             start_sync,
