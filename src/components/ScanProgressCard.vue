@@ -26,6 +26,8 @@ const scanPhaseTitle = computed(() => {
       return `Comparing ${targetLabel} Files with Backup`
     case 'completed':
       return 'Scan Complete'
+    case 'incomplete':
+      return 'Scan Incomplete'
     default:
       return `Scanning ${targetLabel}`
   }

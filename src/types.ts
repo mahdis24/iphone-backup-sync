@@ -43,7 +43,14 @@ export interface ScanSummary {
 }
 
 export interface ScanProgressPayload {
-  stage: 'connecting' | 'enumerating' | 'indexing' | 'classifying' | 'completed' | 'cancelled';
+  stage:
+    | 'connecting'
+    | 'enumerating'
+    | 'indexing'
+    | 'classifying'
+    | 'completed'
+    | 'incomplete'
+    | 'cancelled';
   message: string;
   current: number;
   total: number;
@@ -60,6 +67,9 @@ export interface ScanResult {
   backup_read_errors?: number;
   folders_scanned?: number;
   scan_warnings?: string[];
+  is_partial_scan?: boolean;
+  previous_scan_files?: number | null;
+  previous_scan_folders?: number | null;
 }
 
 export type ScanCheckpointStage = 'in_progress' | 'device_scan_complete';

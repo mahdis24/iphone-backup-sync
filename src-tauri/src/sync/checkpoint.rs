@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -14,7 +14,12 @@ pub const SCAN_CHECKPOINT_VERSION: u32 = 1;
 const SCAN_STATE_FILENAME: &str = "scan_state.json";
 const SCAN_STATE_TMP_FILENAME: &str = "scan_state.json.tmp";
 const SCAN_FILES_FILENAME: &str = "scan_files.jsonl";
+const SCAN_BASELINES_FILENAME: &str = "scan_baselines.json";
+const SCAN_BASELINES_TMP_FILENAME: &str = "scan_baselines.json.tmp";
 const STATE_SAVE_INTERVAL: Duration = Duration::from_secs(1);
+const PARTIAL_SCAN_MIN_FILE_BASELINE: usize = 500;
+const PARTIAL_SCAN_MIN_FOLDER_BASELINE: usize = 10;
+const PARTIAL_SCAN_THRESHOLD_PCT: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -32,6 +37,8 @@ pub struct ScanStateFile {
     pub stage: ScanCheckpointStage,
     pub pending_folders: Vec<PendingFolder>,
     pub folders_scanned: usize,
+    #[serde(default)]
+    pub dcim_subfolders: usize,
     pub skipped_unreadable_objects: usize,
     pub warnings: Vec<String>,
     pub files_count: usize,
@@ -54,6 +61,27 @@ pub struct ScanCheckpointInfo {
 pub struct LoadedScanCheckpoint {
     pub state: ScanStateFile,
     pub files: Vec<DeviceFile>,
+}
+
+/// Persisted baseline metrics from the latest complete, non-partial scan of a device.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanBaseline {
+    pub files_count: usize,
+    pub folders_scanned: usize,
+    #[serde(default)]
+    pub dcim_subfolders: usize,
+    pub updated_at: u64,
+}
+
+/// Result of comparing a completed scan against prior device and backup counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartialScanAssessment {
+    pub is_partial: bool,
+    pub previous_scan_files: Option<usize>,
+    pub previous_scan_folders: Option<usize>,
+    pub dropped_below_prev_files: bool,
+    pub dropped_below_prev_folders: bool,
+    pub dropped_below_backup_files: bool,
 }
 
 pub fn get_scan_state_path(storage_dir: &Path) -> PathBuf {
@@ -178,6 +206,106 @@ fn save_scan_state_atomic(storage_dir: &Path, state: &ScanStateFile) -> Result<(
     })
 }
 
+fn normalize_baseline_key(device_id: &str) -> String {
+    device_id.trim().to_ascii_lowercase()
+}
+
+fn read_scan_baselines_map(storage_dir: &Path) -> HashMap<String, ScanBaseline> {
+    let path = storage_dir.join(SCAN_BASELINES_FILENAME);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Loads the last known non-partial scan baseline for `device_id`, if any exists.
+pub fn load_scan_baseline(storage_dir: &Path, device_id: &str) -> Option<ScanBaseline> {
+    let key = normalize_baseline_key(device_id);
+    if key.is_empty() {
+        return None;
+    }
+    read_scan_baselines_map(storage_dir).remove(&key)
+}
+
+/// Persists a non-partial scan baseline for `device_id` atomically on disk.
+pub fn save_scan_baseline(
+    storage_dir: &Path,
+    device_id: &str,
+    files_count: usize,
+    folders_scanned: usize,
+    dcim_subfolders: usize,
+) -> Result<(), String> {
+    let key = normalize_baseline_key(device_id);
+    if key.is_empty() || files_count == 0 {
+        return Ok(());
+    }
+    fs::create_dir_all(storage_dir)
+        .map_err(|e| format!("Failed to create baseline directory: {}", e))?;
+    let mut map = read_scan_baselines_map(storage_dir);
+    map.insert(
+        key,
+        ScanBaseline {
+            files_count,
+            folders_scanned,
+            dcim_subfolders,
+            updated_at: current_epoch_secs(),
+        },
+    );
+    let tmp_path = storage_dir.join(SCAN_BASELINES_TMP_FILENAME);
+    let final_path = storage_dir.join(SCAN_BASELINES_FILENAME);
+    let json = serde_json::to_string(&map).map_err(|e| e.to_string())?;
+    fs::write(&tmp_path, json)
+        .map_err(|e| format!("Failed to write temporary scan baseline: {}", e))?;
+    fs::rename(&tmp_path, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("Failed to finalize scan baseline: {}", e)
+    })
+}
+
+/// Returns the minimum expected `DCIM` child count (80% of baseline) when a large library
+/// was previously scanned cleanly.
+pub fn expected_min_dcim_subfolders(baseline: Option<&ScanBaseline>) -> Option<usize> {
+    baseline
+        .filter(|b| b.dcim_subfolders >= PARTIAL_SCAN_MIN_FOLDER_BASELINE)
+        .map(|b| b.dcim_subfolders.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT) / 100)
+}
+
+/// Compares discovered file and folder counts against prior baselines and backup totals
+/// to flag suspected iOS MTP / Windows WPD partial scans.
+pub fn assess_partial_scan(
+    files_count: usize,
+    folders_scanned: usize,
+    total_backup_files: usize,
+    baseline: Option<&ScanBaseline>,
+) -> PartialScanAssessment {
+    let previous_scan_files = baseline.map(|b| b.files_count).filter(|&c| c > 0);
+    let previous_scan_folders = baseline.map(|b| b.folders_scanned).filter(|&c| c > 0);
+
+    let dropped_below_prev_files = previous_scan_files.is_some_and(|prev| {
+        prev >= PARTIAL_SCAN_MIN_FILE_BASELINE
+            && files_count.saturating_mul(100) < prev.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT)
+    });
+    let dropped_below_prev_folders = previous_scan_folders.is_some_and(|prev| {
+        prev >= PARTIAL_SCAN_MIN_FOLDER_BASELINE
+            && folders_scanned > 0
+            && folders_scanned.saturating_mul(100) < prev.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT)
+    });
+    let dropped_below_backup_files = total_backup_files >= PARTIAL_SCAN_MIN_FILE_BASELINE
+        && files_count.saturating_mul(100)
+            < total_backup_files.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT);
+
+    PartialScanAssessment {
+        is_partial: dropped_below_prev_files
+            || dropped_below_prev_folders
+            || dropped_below_backup_files,
+        previous_scan_files,
+        previous_scan_folders,
+        dropped_below_prev_files,
+        dropped_below_prev_folders,
+        dropped_below_backup_files,
+    }
+}
+
 /// Incrementally persists discovered device files and DFS folder checkpoints during scanning.
 pub struct ScanCheckpointWriter {
     storage_dir: PathBuf,
@@ -219,6 +347,7 @@ impl ScanCheckpointWriter {
                 needs_id_refresh: false,
             }],
             folders_scanned: 0,
+            dcim_subfolders: 0,
             skipped_unreadable_objects: 0,
             warnings: Vec::new(),
             files_count: 0,
@@ -301,6 +430,7 @@ impl ScanCheckpointWriter {
         &mut self,
         pending_folders: &[PendingFolder],
         folders_scanned: usize,
+        dcim_subfolders: usize,
         skipped_unreadable_objects: usize,
         warnings: &[String],
         force: bool,
@@ -316,6 +446,7 @@ impl ScanCheckpointWriter {
         self.state.stage = ScanCheckpointStage::InProgress;
         self.state.pending_folders = pending_folders.to_vec();
         self.state.folders_scanned = folders_scanned;
+        self.state.dcim_subfolders = dcim_subfolders;
         self.state.skipped_unreadable_objects = skipped_unreadable_objects;
         self.state.warnings = warnings.to_vec();
         self.state.files_count = self.seen_paths.len();
@@ -329,6 +460,7 @@ impl ScanCheckpointWriter {
     pub fn mark_device_scan_complete(
         &mut self,
         folders_scanned: usize,
+        dcim_subfolders: usize,
         skipped_unreadable_objects: usize,
         warnings: &[String],
     ) -> Result<(), String> {
@@ -339,6 +471,7 @@ impl ScanCheckpointWriter {
         self.state.stage = ScanCheckpointStage::DeviceScanComplete;
         self.state.pending_folders.clear();
         self.state.folders_scanned = folders_scanned;
+        self.state.dcim_subfolders = dcim_subfolders;
         self.state.skipped_unreadable_objects = skipped_unreadable_objects;
         self.state.warnings = warnings.to_vec();
         self.state.files_count = self.seen_paths.len();
@@ -405,7 +538,7 @@ mod tests {
                 needs_id_refresh: false,
             }];
             writer
-                .commit_progress(&remaining, 3, 1, &["warn".to_string()], true)
+                .commit_progress(&remaining, 3, 2, 1, &["warn".to_string()], true)
                 .unwrap();
         }
 
@@ -446,7 +579,7 @@ mod tests {
             ];
             assert_eq!(writer.append_files(&batch2).unwrap(), 1);
             writer
-                .mark_device_scan_complete(4, 1, &["warn".to_string()])
+                .mark_device_scan_complete(4, 2, 1, &["warn".to_string()])
                 .unwrap();
         }
 
@@ -457,6 +590,49 @@ mod tests {
 
         clear_scan_checkpoint(&dir).unwrap();
         assert!(load_scan_checkpoint_info(&dir).is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_scan_baseline_persistence_and_partial_assessment() {
+        let dir = test_temp_dir("scan_baseline");
+
+        save_scan_baseline(&dir, "USB\\VID_05AC&PID_12A8\\123", 119_563, 145, 144).unwrap();
+        let loaded = load_scan_baseline(&dir, "usb\\vid_05ac&pid_12a8\\123").unwrap();
+        assert_eq!(loaded.files_count, 119_563);
+        assert_eq!(loaded.folders_scanned, 145);
+        assert_eq!(loaded.dcim_subfolders, 144);
+        assert_eq!(expected_min_dcim_subfolders(Some(&loaded)), Some(115));
+
+        // Matches the reported partial scan (~30,219 files / 49 folders vs ~119.5k / 145)
+        let partial = assess_partial_scan(30_219, 49, 119_580, Some(&loaded));
+        assert!(partial.is_partial);
+        assert!(partial.dropped_below_prev_files);
+        assert!(partial.dropped_below_prev_folders);
+        assert!(partial.dropped_below_backup_files);
+        assert_eq!(partial.previous_scan_files, Some(119_563));
+        assert_eq!(partial.previous_scan_folders, Some(145));
+
+        // Backup-only mismatch (e.g. first scan on a different USB port / fresh PC)
+        let backup_only_partial = assess_partial_scan(30_219, 49, 119_580, None);
+        assert!(backup_only_partial.is_partial);
+        assert!(!backup_only_partial.dropped_below_prev_files);
+        assert!(backup_only_partial.dropped_below_backup_files);
+
+        // Normal full scan with newly added files passes cleanly
+        let complete = assess_partial_scan(119_620, 146, 119_580, Some(&loaded));
+        assert!(!complete.is_partial);
+
+        // Small library below minimum baseline thresholds does not false-trigger
+        let small_baseline = ScanBaseline {
+            files_count: 200,
+            folders_scanned: 4,
+            dcim_subfolders: 3,
+            updated_at: 1,
+        };
+        assert_eq!(expected_min_dcim_subfolders(Some(&small_baseline)), None);
+        assert!(!assess_partial_scan(100, 2, 200, Some(&small_baseline)).is_partial);
 
         let _ = fs::remove_dir_all(&dir);
     }

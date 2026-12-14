@@ -17,6 +17,7 @@ import { getErrorMessage, normalizeSkipKey } from '../utils/format'
 
 const STORAGE_KEY_BACKUP_PATH = 'iphone_backup_sync_destination'
 const STORAGE_KEY_LAST_SCAN_COUNTS = 'iphone_backup_sync_last_scan_counts'
+const STORAGE_KEY_LAST_SCAN_FOLDERS = 'iphone_backup_sync_last_scan_folders'
 const STORAGE_KEY_KEEP_DRIVE_AWAKE = 'iphone_backup_sync_keep_drive_awake'
 
 function loadSavedBackupPath(): string | null {
@@ -43,12 +44,10 @@ function loadSavedKeepDriveAwake(): boolean {
   }
 }
 
-function loadLastScanCounts(): Record<string, number> {
+function loadDeviceCountMap(storageKey: string): Record<string, number> {
   try {
     const raw =
-      typeof window !== 'undefined' ?
-        localStorage.getItem(STORAGE_KEY_LAST_SCAN_COUNTS)
-      : null
+      typeof window !== 'undefined' ? localStorage.getItem(storageKey) : null
     if (!raw) return {}
     const parsed: unknown = JSON.parse(raw)
     return parsed && typeof parsed === 'object' ?
@@ -59,12 +58,16 @@ function loadLastScanCounts(): Record<string, number> {
   }
 }
 
-function saveLastScanCount(deviceId: string, count: number) {
+function saveDeviceCountEntry(
+  storageKey: string,
+  deviceId: string,
+  count: number
+) {
   try {
     if (typeof window === 'undefined' || count <= 0) return
-    const counts = loadLastScanCounts()
+    const counts = loadDeviceCountMap(storageKey)
     counts[deviceId] = count
-    localStorage.setItem(STORAGE_KEY_LAST_SCAN_COUNTS, JSON.stringify(counts))
+    localStorage.setItem(storageKey, JSON.stringify(counts))
   } catch {
     // Ignore storage errors in restricted webview contexts
   }
@@ -541,33 +544,77 @@ export function useBackupSync(options: UseBackupSyncOptions) {
         warnings.push(...result.scan_warnings)
       }
 
-      const prevCounts = loadLastScanCounts()
-      const prevCount = prevCounts[targetDeviceId]
+      const prevCounts = loadDeviceCountMap(STORAGE_KEY_LAST_SCAN_COUNTS)
+      const prevFolderCounts = loadDeviceCountMap(STORAGE_KEY_LAST_SCAN_FOLDERS)
+      const localPrevFiles = prevCounts[targetDeviceId]
+      const localPrevFolders = prevFolderCounts[targetDeviceId]
+
+      const effectivePrevFiles = Math.max(
+        typeof localPrevFiles === 'number' ? localPrevFiles : 0,
+        result.previous_scan_files ?? 0
+      )
+      const effectivePrevFolders = Math.max(
+        typeof localPrevFolders === 'number' ? localPrevFolders : 0,
+        result.previous_scan_folders ?? 0
+      )
+
       const hasPrevDrop =
-        typeof prevCount === 'number' &&
-        prevCount >= 500 &&
-        result.files.length < prevCount * 0.8
+        effectivePrevFiles >= 500 &&
+        result.files.length < effectivePrevFiles * 0.8
+      const hasPrevFolderDrop =
+        effectivePrevFolders >= 10 &&
+        (result.folders_scanned ?? 0) > 0 &&
+        (result.folders_scanned ?? 0) < effectivePrevFolders * 0.8
       const hasBackupMismatchDrop =
         result.summary.total_backup_files >= 500 &&
         result.files.length < result.summary.total_backup_files * 0.8
+      const isPartialScan =
+        Boolean(result.is_partial_scan) ||
+        hasPrevDrop ||
+        hasPrevFolderDrop ||
+        hasBackupMismatchDrop
 
-      if (hasPrevDrop || hasBackupMismatchDrop) {
+      if (isPartialScan) {
         const baselineParts: string[] = []
         if (hasPrevDrop) {
-          baselineParts.push(`previous scan: ${prevCount.toLocaleString()}`)
+          baselineParts.push(
+            `previous scan: ${effectivePrevFiles.toLocaleString()} files`
+          )
+        }
+        if (hasPrevFolderDrop) {
+          baselineParts.push(
+            `previous folders: ${effectivePrevFolders.toLocaleString()}`
+          )
         }
         if (hasBackupMismatchDrop) {
           baselineParts.push(
             `backup has ${result.summary.total_backup_files.toLocaleString()} files`
           )
         }
+        const folderDetail =
+          result.folders_scanned && result.folders_scanned > 0 ?
+            ` across ${result.folders_scanned.toLocaleString()} folders`
+          : ''
+        const baselineDetail =
+          baselineParts.length > 0 ? ` (${baselineParts.join(', ')})` : ''
         warnings.push(
-          `Only ${result.files.length.toLocaleString()} files were discovered on "${targetDeviceName}" (${baselineParts.join(', ')}). On large libraries, iOS MTP can expose a partial folder list if the phone locked, Photos/iCloud is busy, or the USB session stalled. Keep your iPhone unlocked on the home screen, use a direct USB port, and re-scan.`
+          `Incomplete scan detected: only ${result.files.length.toLocaleString()} files${folderDetail} were discovered on "${targetDeviceName}"${baselineDetail}. Because iOS MTP / Windows WPD returned a partial folder list, missing folders may contain newly added or unbacked-up media, so this backup cannot be treated as complete.\nTo fix: Unplug the USB cable, keep your iPhone unlocked on the Home Screen (temporarily set Auto-Lock to Never), plug it back into a direct PC USB port, and run Scan iPhone again. Re-scanning without unplugging can keep reading a cached WPD/MTP session. If Windows File Explorer (Apple iPhone -> Internal Storage -> DCIM) still shows missing folders after replugging, restart your iPhone and reconnect.`
         )
       }
 
-      if (!hasPrevDrop && result.files.length > 0) {
-        saveLastScanCount(targetDeviceId, result.files.length)
+      if (!isPartialScan && result.files.length > 0) {
+        saveDeviceCountEntry(
+          STORAGE_KEY_LAST_SCAN_COUNTS,
+          targetDeviceId,
+          result.files.length
+        )
+        if (result.folders_scanned && result.folders_scanned > 0) {
+          saveDeviceCountEntry(
+            STORAGE_KEY_LAST_SCAN_FOLDERS,
+            targetDeviceId,
+            result.folders_scanned
+          )
+        }
       }
 
       syncWarning.value = warnings.length > 0 ? warnings.join('\n') : null
@@ -576,11 +623,16 @@ export function useBackupSync(options: UseBackupSyncOptions) {
         result.folders_scanned && result.folders_scanned > 0 ?
           ` across ${result.folders_scanned.toLocaleString()} folders`
         : ''
-      const scanSummaryText = `Scan complete: ${result.files.length.toLocaleString()} files discovered${folderSuffix} (${result.summary.new_count.toLocaleString()} new, ${result.summary.mismatch_count.toLocaleString()} size mismatch).`
+      const scanSummaryText =
+        isPartialScan ? null : (
+          `Scan complete: ${result.files.length.toLocaleString()} files discovered${folderSuffix} (${result.summary.new_count.toLocaleString()} new, ${result.summary.mismatch_count.toLocaleString()} size mismatch).`
+        )
 
       if (result.recovered_files && result.recovered_files.length > 0) {
         const count = result.recovered_files.length
-        syncNotice.value = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced. ${scanSummaryText}`
+        const prefix = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced.`
+        syncNotice.value =
+          scanSummaryText ? `${prefix} ${scanSummaryText}` : prefix
       } else {
         syncNotice.value = scanSummaryText
       }

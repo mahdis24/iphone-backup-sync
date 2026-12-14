@@ -1,16 +1,17 @@
 pub mod sync;
 pub mod wpd;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::sync::{
-    DriveKeepAliveGuard, FileClassification, ScanCheckpointInfo, ScanCheckpointStage,
+    DriveKeepAliveGuard, FileClassification, ScanBaseline, ScanCheckpointInfo, ScanCheckpointStage,
     ScanCheckpointWriter, ScanProgressPayload, ScanResult, ScannedFile, SyncController,
-    SyncProgressPayload, WakeLockGuard, clear_scan_checkpoint, load_scan_checkpoint_full,
-    load_scan_checkpoint_info,
+    SyncProgressPayload, WakeLockGuard, assess_partial_scan, clear_scan_checkpoint,
+    expected_min_dcim_subfolders, load_scan_baseline, load_scan_checkpoint_full,
+    load_scan_checkpoint_info, save_scan_baseline,
 };
 use crate::wpd::{DeviceInfo, ScanFilesOutcome, ScanResumeSeed};
 
@@ -97,9 +98,11 @@ async fn get_devices() -> Result<Vec<DeviceInfo>, String> {
 #[allow(clippy::too_many_arguments)]
 fn run_device_scan_phase(
     app_handle: &AppHandle,
+    storage_dir: &Path,
     device_id: &str,
     cancel_scan_flag: &AtomicBool,
     seed: Option<ScanResumeSeed>,
+    baseline: Option<&ScanBaseline>,
     mut writer: ScanCheckpointWriter,
 ) -> Result<ScanFilesOutcome, String> {
     let initial_count = seed.as_ref().map_or(0, |s| s.files.len());
@@ -155,6 +158,7 @@ fn run_device_scan_phase(
         device_guard,
         cancel_scan_flag,
         seed,
+        expected_min_dcim_subfolders(baseline),
         |folder_or_path, maybe_file| {
             if maybe_file.is_some() {
                 count += 1;
@@ -190,6 +194,7 @@ fn run_device_scan_phase(
             writer.commit_progress(
                 update.pending_folders,
                 update.folders_scanned,
+                update.dcim_subfolders,
                 update.skipped_unreadable_objects,
                 update.warnings,
                 update.force_save,
@@ -197,11 +202,24 @@ fn run_device_scan_phase(
         },
     )?;
 
-    writer.mark_device_scan_complete(
+    let pre_backup_assessment = assess_partial_scan(
+        scan_outcome.files.len(),
         scan_outcome.folders_scanned,
-        scan_outcome.skipped_unreadable_objects,
-        &scan_outcome.warnings,
-    )?;
+        0,
+        baseline,
+    );
+    if pre_backup_assessment.is_partial {
+        // Close scan_files.jsonl before removing checkpoint files on Windows.
+        drop(writer);
+        let _ = clear_scan_checkpoint(storage_dir);
+    } else {
+        writer.mark_device_scan_complete(
+            scan_outcome.folders_scanned,
+            scan_outcome.dcim_subfolders,
+            scan_outcome.skipped_unreadable_objects,
+            &scan_outcome.warnings,
+        )?;
+    }
 
     Ok(scan_outcome)
 }
@@ -274,6 +292,7 @@ async fn scan_device(
         let _com = wpd::ComGuard::new();
         let _wake_lock = WakeLockGuard::acquire(keep_awake);
         let _drive_keepalive = DriveKeepAliveGuard::start(backup_path.clone(), keep_awake);
+        let baseline = load_scan_baseline(&storage_dir, &device_id);
 
         let scan_outcome = if resume_mode {
             match load_scan_checkpoint_full(&storage_dir)? {
@@ -292,6 +311,7 @@ async fn scan_device(
                         ScanFilesOutcome {
                             files: loaded.files,
                             folders_scanned: loaded.state.folders_scanned,
+                            dcim_subfolders: loaded.state.dcim_subfolders,
                             skipped_unreadable_objects: loaded.state.skipped_unreadable_objects,
                             warnings: loaded.state.warnings,
                         }
@@ -300,6 +320,7 @@ async fn scan_device(
                             files: loaded.files.clone(),
                             pending_folders: loaded.state.pending_folders.clone(),
                             folders_scanned: loaded.state.folders_scanned,
+                            dcim_subfolders: loaded.state.dcim_subfolders,
                             skipped_unreadable_objects: loaded.state.skipped_unreadable_objects,
                             warnings: loaded.state.warnings.clone(),
                         };
@@ -311,9 +332,11 @@ async fn scan_device(
                         )?;
                         run_device_scan_phase(
                             &app_handle,
+                            &storage_dir,
                             &device_id,
                             &cancel_scan_flag,
                             Some(seed),
+                            baseline.as_ref(),
                             writer,
                         )?
                     }
@@ -325,7 +348,15 @@ async fn scan_device(
                         &dev_name,
                         &trimmed_backup_dir,
                     )?;
-                    run_device_scan_phase(&app_handle, &device_id, &cancel_scan_flag, None, writer)?
+                    run_device_scan_phase(
+                        &app_handle,
+                        &storage_dir,
+                        &device_id,
+                        &cancel_scan_flag,
+                        None,
+                        baseline.as_ref(),
+                        writer,
+                    )?
                 }
             }
         } else {
@@ -335,7 +366,15 @@ async fn scan_device(
                 &dev_name,
                 &trimmed_backup_dir,
             )?;
-            run_device_scan_phase(&app_handle, &device_id, &cancel_scan_flag, None, writer)?
+            run_device_scan_phase(
+                &app_handle,
+                &storage_dir,
+                &device_id,
+                &cancel_scan_flag,
+                None,
+                baseline.as_ref(),
+                writer,
+            )?
         };
 
         if cancel_scan_flag.load(Ordering::Relaxed) {
@@ -422,19 +461,56 @@ async fn scan_device(
             },
         )?;
 
+        let assessment = assess_partial_scan(
+            scan_outcome.files.len(),
+            scan_outcome.folders_scanned,
+            backup_index.entries.len(),
+            baseline.as_ref(),
+        );
+
+        if assessment.is_partial {
+            let _ = clear_scan_checkpoint(&storage_dir);
+        } else if !scan_outcome.files.is_empty() {
+            let _ = save_scan_baseline(
+                &storage_dir,
+                &device_id,
+                scan_outcome.files.len(),
+                scan_outcome.folders_scanned,
+                scan_outcome.dcim_subfolders,
+            );
+        }
+
         scan_result.backup_dir_exists = backup_index.dir_exists;
         scan_result.backup_read_errors = backup_index.read_errors;
         scan_result.folders_scanned = scan_outcome.folders_scanned;
         scan_result.scan_warnings = scan_outcome.warnings;
+        scan_result.is_partial_scan = assessment.is_partial;
+        scan_result.previous_scan_files = assessment.previous_scan_files;
+        scan_result.previous_scan_folders = assessment.previous_scan_folders;
+
+        let (progress_stage, progress_message) = if assessment.is_partial {
+            (
+                "incomplete",
+                format!(
+                    "Scan incomplete: only {} files discovered.",
+                    scan_outcome.files.len()
+                ),
+            )
+        } else {
+            (
+                "completed",
+                format!(
+                    "Scan complete: {} files discovered.",
+                    scan_outcome.files.len()
+                ),
+            )
+        };
 
         let _ = app_handle.emit(
             "scan-progress",
             ScanProgressPayload {
-                stage: "completed".to_string(),
-                message: format!(
-                    "Scan complete: {} files discovered.",
-                    scan_outcome.files.len()
-                ),
+                stage: progress_stage.to_string(),
+                message: progress_message,
                 current: scan_outcome.files.len(),
                 total: scan_outcome.files.len(),
                 percent: 100,

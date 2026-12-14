@@ -13,8 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 pub use checkpoint::{
-    LoadedScanCheckpoint, ScanCheckpointInfo, ScanCheckpointStage, ScanCheckpointWriter,
-    ScanStateFile, clear_scan_checkpoint, load_scan_checkpoint_full, load_scan_checkpoint_info,
+    LoadedScanCheckpoint, PartialScanAssessment, ScanBaseline, ScanCheckpointInfo,
+    ScanCheckpointStage, ScanCheckpointWriter, ScanStateFile, assess_partial_scan,
+    clear_scan_checkpoint, expected_min_dcim_subfolders, load_scan_baseline,
+    load_scan_checkpoint_full, load_scan_checkpoint_info, save_scan_baseline,
 };
 pub use keep_alive::{
     DriveKeepAliveGuard, KEEPALIVE_FILENAME, WakeLockGuard, is_keepalive_file_name,
@@ -104,6 +106,15 @@ pub struct ScanResult {
     /// Non-fatal warnings encountered during device scanning or backup indexing.
     #[serde(default)]
     pub scan_warnings: Vec<String>,
+    /// True when discovered files or folders dropped far below expected baselines.
+    #[serde(default)]
+    pub is_partial_scan: bool,
+    /// Previous non-partial file count recorded for this device, if any.
+    #[serde(default)]
+    pub previous_scan_files: Option<usize>,
+    /// Previous non-partial folder count recorded for this device, if any.
+    #[serde(default)]
+    pub previous_scan_folders: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

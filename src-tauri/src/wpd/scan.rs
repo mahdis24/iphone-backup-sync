@@ -24,6 +24,7 @@ const CHECKPOINT_FILE_BATCH_SIZE: usize = 100;
 pub struct ScanFilesOutcome {
     pub files: Vec<DeviceFile>,
     pub folders_scanned: usize,
+    pub dcim_subfolders: usize,
     pub skipped_unreadable_objects: usize,
     pub warnings: Vec<String>,
 }
@@ -124,6 +125,7 @@ pub struct ScanResumeSeed {
     pub files: Vec<DeviceFile>,
     pub pending_folders: Vec<PendingFolder>,
     pub folders_scanned: usize,
+    pub dcim_subfolders: usize,
     pub skipped_unreadable_objects: usize,
     pub warnings: Vec<String>,
 }
@@ -133,6 +135,7 @@ pub struct ScanCheckpointUpdate<'a> {
     pub new_files: &'a [DeviceFile],
     pub pending_folders: &'a [PendingFolder],
     pub folders_scanned: usize,
+    pub dcim_subfolders: usize,
     pub skipped_unreadable_objects: usize,
     pub warnings: &'a [String],
     pub force_save: bool,
@@ -442,12 +445,24 @@ where
         new_files: pending_batch.as_slice(),
         pending_folders,
         folders_scanned: outcome.folders_scanned,
+        dcim_subfolders: outcome.dcim_subfolders,
         skipped_unreadable_objects: outcome.skipped_unreadable_objects,
         warnings: outcome.warnings.as_slice(),
         force_save,
     })?;
     pending_batch.clear();
     Ok(())
+}
+
+pub(crate) fn should_retry_dcim_enumeration(
+    rel_path: &str,
+    child_count: usize,
+    expected_min_children: Option<usize>,
+    can_reopen: bool,
+) -> bool {
+    can_reopen
+        && rel_path.eq_ignore_ascii_case("DCIM")
+        && expected_min_children.is_some_and(|min| child_count < min)
 }
 
 unsafe fn resolve_folder_id_with_session(
@@ -500,6 +515,7 @@ pub fn scan_files_resumable<F, C>(
     device: WpdDeviceGuard,
     cancel_flag: &AtomicBool,
     seed: Option<ScanResumeSeed>,
+    expected_min_dcim_subfolders: Option<usize>,
     mut on_progress: F,
     mut on_checkpoint: C,
 ) -> Result<ScanFilesOutcome, String>
@@ -526,6 +542,7 @@ where
                 }
             }
             outcome.folders_scanned = seed_state.folders_scanned;
+            outcome.dcim_subfolders = seed_state.dcim_subfolders;
             outcome.skipped_unreadable_objects = seed_state.skipped_unreadable_objects;
             outcome.warnings = seed_state.warnings;
             stack = seed_state.pending_folders;
@@ -654,6 +671,52 @@ where
 
             if !folder.is_device_root {
                 enumerated_any = true;
+            }
+
+            // If DCIM returned far fewer entries than the prior baseline, immediately reopen
+            // the WPD session once and re-enumerate DCIM before spending minutes walking a partial tree.
+            if should_retry_dcim_enumeration(
+                &folder.rel_path,
+                child_ids.len(),
+                expected_min_dcim_subfolders,
+                session.can_reopen(),
+            ) && session.reopen(cancel_flag)?
+            {
+                mark_stack_needs_refresh(&mut stack);
+                if let Ok(Some(fresh_dcim_id)) =
+                    resolve_folder_id_with_session(&mut session, &folder, cancel_flag)
+                {
+                    folder.object_id = fresh_dcim_id;
+                }
+                if cancel_flag.load(Ordering::Relaxed) {
+                    let remaining = stack_with_current(&stack, &folder);
+                    let _ = flush_checkpoint_batch(
+                        &mut pending_batch,
+                        &remaining,
+                        &outcome,
+                        true,
+                        &mut on_checkpoint,
+                    );
+                    return Err("Scan cancelled by user".to_string());
+                }
+                match enumerate_folder_children_with_retry(&mut session, &mut folder, cancel_flag) {
+                    Ok(fresh_ids) if fresh_ids.len() > child_ids.len() => {
+                        child_ids = fresh_ids;
+                    }
+                    Ok(_) => {}
+                    Err(_) if cancel_flag.load(Ordering::Relaxed) => {
+                        let remaining = stack_with_current(&stack, &folder);
+                        let _ = flush_checkpoint_batch(
+                            &mut pending_batch,
+                            &remaining,
+                            &outcome,
+                            true,
+                            &mut on_checkpoint,
+                        );
+                        return Err("Scan cancelled by user".to_string());
+                    }
+                    Err(_) => {}
+                }
             }
 
             let mut child_folders: Vec<PendingFolder> = Vec::new();
@@ -897,6 +960,10 @@ where
                 }
             }
 
+            if folder.rel_path.eq_ignore_ascii_case("DCIM") {
+                outcome.dcim_subfolders = child_folders.len();
+            }
+
             // Push subfolders in reverse order so DFS pops them in natural enumeration order.
             for sub in child_folders.into_iter().rev() {
                 stack.push(sub);
@@ -951,6 +1018,7 @@ where
         device_pnp_id,
         device,
         cancel_flag,
+        None,
         None,
         on_progress,
         |_| Ok(()),
@@ -1349,5 +1417,20 @@ mod tests {
         assert!(!is_stale_object_id_error("Access denied (0x80070005)"));
         assert!(is_recoverable_wpd_error("0x802A0001 device not open"));
         assert!(is_recoverable_wpd_error("0x80070079 semaphore timeout"));
+    }
+
+    #[test]
+    fn test_should_retry_dcim_enumeration_only_on_truncated_dcim_with_reopen_budget() {
+        assert!(should_retry_dcim_enumeration("DCIM", 48, Some(96), true));
+        assert!(should_retry_dcim_enumeration("dcim", 48, Some(96), true));
+        assert!(!should_retry_dcim_enumeration("DCIM", 120, Some(96), true));
+        assert!(!should_retry_dcim_enumeration("DCIM", 48, Some(96), false));
+        assert!(!should_retry_dcim_enumeration("DCIM", 48, None, true));
+        assert!(!should_retry_dcim_enumeration(
+            "DCIM/100APPLE",
+            48,
+            Some(96),
+            true
+        ));
     }
 }
