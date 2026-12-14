@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-14
+
+### Added
+
+- **Scan Baselines & Early `DCIM` Truncation Retry (`sync/checkpoint.rs`, `wpd/scan.rs`, `lib.rs`, `useBackupSync.ts`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Persists per-device non-partial scan baselines (`scan_baselines.json` for `files_count`, `folders_scanned`, and `dcim_subfolders`) alongside frontend folder-count baselines (`iphone_backup_sync_last_scan_folders`).
+  - Added `should_retry_dcim_enumeration` in `scan_files_resumable` to immediately reopen the WPD session and re-enumerate `DCIM` once if `DCIM` returns fewer than 80% of its previously recorded subfolders.
+  - Added `is_partial_scan`, `previous_scan_files`, and `previous_scan_folders` to `ScanResult` via `assess_partial_scan`.
+
+### Fixed
+
+- **Incomplete Scan Status, Checkpoint Guard & Recovery Guidance (`lib.rs`, `ScanProgressCard.vue`, `useBackupSync.ts`) ([#2](https://github.com/mahdis24/iphone-backup-sync/issues/2))**:
+  - Stopped reporting suspected partial scans (file count, folder count, or backup-size drops below 80%) as **"Scan complete"** in `scan-progress` (`incomplete` stage) and the `syncNotice` banner.
+  - Cleared partial scan checkpoints instead of persisting them as `DeviceScanComplete` (avoiding **Load & Check Backup** prompts for truncated scans), and guarded baseline writes against both `hasPrevDrop` and `hasBackupMismatchDrop` so partial first scans never poison saved baselines.
+  - Updated the partial-scan warning banner to instruct users to physically unplug and reconnect the USB cable while unlocked (to reset cached Windows WPD / iOS MTP sessions), verify `DCIM` in Windows File Explorer, and restart the iPhone if needed.
+
 ## [0.6.0] - 2026-12-06
 
 ### Added
