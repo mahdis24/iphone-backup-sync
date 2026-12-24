@@ -285,6 +285,7 @@ where
         backup_dir_exists: true,
         backup_read_errors: 0,
         folders_scanned: 0,
+        dcim_subfolders: 0,
         scan_warnings: Vec::new(),
         is_partial_scan: false,
         previous_scan_files: None,

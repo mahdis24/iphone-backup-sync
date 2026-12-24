@@ -280,6 +280,7 @@ pub fn assess_partial_scan(
 ) -> PartialScanAssessment {
     let previous_scan_files = baseline.map(|b| b.files_count).filter(|&c| c > 0);
     let previous_scan_folders = baseline.map(|b| b.folders_scanned).filter(|&c| c > 0);
+    let has_baseline = previous_scan_files.is_some();
 
     let dropped_below_prev_files = previous_scan_files.is_some_and(|prev| {
         prev >= PARTIAL_SCAN_MIN_FILE_BASELINE
@@ -290,7 +291,11 @@ pub fn assess_partial_scan(
             && folders_scanned > 0
             && folders_scanned.saturating_mul(100) < prev.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT)
     });
-    let dropped_below_backup_files = total_backup_files >= PARTIAL_SCAN_MIN_FILE_BASELINE
+    // Only compare against total backup size when the device does not yet have an
+    // established scan baseline; users who delete backed-up photos from their iPhone
+    // legitimately drop below the cumulative backup count.
+    let dropped_below_backup_files = !has_baseline
+        && total_backup_files >= PARTIAL_SCAN_MIN_FILE_BASELINE
         && files_count.saturating_mul(100)
             < total_backup_files.saturating_mul(PARTIAL_SCAN_THRESHOLD_PCT);
 
@@ -610,7 +615,7 @@ mod tests {
         assert!(partial.is_partial);
         assert!(partial.dropped_below_prev_files);
         assert!(partial.dropped_below_prev_folders);
-        assert!(partial.dropped_below_backup_files);
+        assert!(!partial.dropped_below_backup_files);
         assert_eq!(partial.previous_scan_files, Some(119_563));
         assert_eq!(partial.previous_scan_folders, Some(145));
 
@@ -619,6 +624,20 @@ mod tests {
         assert!(backup_only_partial.is_partial);
         assert!(!backup_only_partial.dropped_below_prev_files);
         assert!(backup_only_partial.dropped_below_backup_files);
+
+        // User-confirmed baseline overrides cumulative backup file count after deletions on phone
+        save_scan_baseline(&dir, "USB\\VID_05AC&PID_12A8\\123", 6_202, 45, 44).unwrap();
+        let confirmed = load_scan_baseline(&dir, "usb\\vid_05ac&pid_12a8\\123").unwrap();
+        let post_delete_scan = assess_partial_scan(6_202, 45, 23_743, Some(&confirmed));
+        assert!(!post_delete_scan.is_partial);
+        assert!(!post_delete_scan.dropped_below_backup_files);
+
+        // Subsequent MTP truncation still triggers against the confirmed lower baseline
+        let truncated_after_confirm = assess_partial_scan(2_000, 15, 23_743, Some(&confirmed));
+        assert!(truncated_after_confirm.is_partial);
+        assert!(truncated_after_confirm.dropped_below_prev_files);
+        assert!(truncated_after_confirm.dropped_below_prev_folders);
+        assert!(!truncated_after_confirm.dropped_below_backup_files);
 
         // Normal full scan with newly added files passes cleanly
         let complete = assess_partial_scan(119_620, 146, 119_580, Some(&loaded));

@@ -6,6 +6,7 @@ import type {
   CheckpointBannerState,
   DeviceInfo,
   FileClassification,
+  PartialScanWarningState,
   ScanCheckpointInfo,
   ScanProgressPayload,
   ScanResult,
@@ -64,13 +65,38 @@ function saveDeviceCountEntry(
   count: number
 ) {
   try {
-    if (typeof window === 'undefined' || count <= 0) return
+    if (typeof window === 'undefined') return
     const counts = loadDeviceCountMap(storageKey)
-    counts[deviceId] = count
+    if (count > 0) {
+      counts[deviceId] = count
+    } else {
+      delete counts[deviceId]
+    }
     localStorage.setItem(storageKey, JSON.stringify(counts))
   } catch {
     // Ignore storage errors in restricted webview contexts
   }
+}
+
+function formatScanCompleteNotice(
+  filesCount: number,
+  foldersScanned: number,
+  newCount: number,
+  mismatchCount: number,
+  recoveredCount: number,
+  prefixNote?: string
+): string {
+  const folderSuffix =
+    foldersScanned > 0 ?
+      ` across ${foldersScanned.toLocaleString()} folders`
+    : ''
+  const scanSummaryText = `Scan complete: ${filesCount.toLocaleString()} files discovered${folderSuffix} (${newCount.toLocaleString()} new, ${mismatchCount.toLocaleString()} size mismatch).`
+  const baseText =
+    prefixNote ? `${prefixNote} ${scanSummaryText}` : scanSummaryText
+  if (recoveredCount > 0) {
+    return `Warning: ${recoveredCount} interrupted transfer(s) were cleaned up and will be re-synced. ${baseText}`
+  }
+  return baseText
 }
 
 function createEmptySummary(): ScanSummary {
@@ -144,6 +170,8 @@ export function useBackupSync(options: UseBackupSyncOptions) {
   const currentFileBarKey = ref(0)
   const syncError = ref<string | null>(null)
   const syncWarning = ref<string | null>(null)
+  const partialScanWarning = ref<PartialScanWarningState | null>(null)
+  const isConfirmingBaseline = ref(false)
   const syncNotice = ref<string | null>(null)
 
   let prevProgressPath = ''
@@ -402,6 +430,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     currentProgress.value = null
     syncError.value = null
     syncWarning.value = null
+    partialScanWarning.value = null
     syncNotice.value =
       manual ?
         `Switched source device to "${nextDevice.name}". Run a scan to inspect its files.`
@@ -507,6 +536,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     }
     syncNotice.value = null
     syncWarning.value = null
+    partialScanWarning.value = null
     syncError.value = null
 
     try {
@@ -549,14 +579,22 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       const localPrevFiles = prevCounts[targetDeviceId]
       const localPrevFolders = prevFolderCounts[targetDeviceId]
 
-      const effectivePrevFiles = Math.max(
-        typeof localPrevFiles === 'number' ? localPrevFiles : 0,
-        result.previous_scan_files ?? 0
-      )
-      const effectivePrevFolders = Math.max(
-        typeof localPrevFolders === 'number' ? localPrevFolders : 0,
-        result.previous_scan_folders ?? 0
-      )
+      // Prefer the persisted backend baseline when present so user-confirmed
+      // downward baseline updates are not overridden by stale localStorage values.
+      const hasBackendBaseline =
+        result.previous_scan_files != null ||
+        result.previous_scan_folders != null
+
+      const effectivePrevFiles =
+        hasBackendBaseline ?
+          (result.previous_scan_files ?? 0)
+        : typeof localPrevFiles === 'number' ? localPrevFiles
+        : 0
+      const effectivePrevFolders =
+        hasBackendBaseline ?
+          (result.previous_scan_folders ?? 0)
+        : typeof localPrevFolders === 'number' ? localPrevFolders
+        : 0
 
       const hasPrevDrop =
         effectivePrevFiles >= 500 &&
@@ -566,6 +604,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
         (result.folders_scanned ?? 0) > 0 &&
         (result.folders_scanned ?? 0) < effectivePrevFolders * 0.8
       const hasBackupMismatchDrop =
+        !hasBackendBaseline &&
         result.summary.total_backup_files >= 500 &&
         result.files.length < result.summary.total_backup_files * 0.8
       const isPartialScan =
@@ -597,9 +636,19 @@ export function useBackupSync(options: UseBackupSyncOptions) {
           : ''
         const baselineDetail =
           baselineParts.length > 0 ? ` (${baselineParts.join(', ')})` : ''
-        warnings.push(
-          `Incomplete scan detected: only ${result.files.length.toLocaleString()} files${folderDetail} were discovered on "${targetDeviceName}"${baselineDetail}. Because iOS MTP / Windows WPD returned a partial folder list, missing folders may contain newly added or unbacked-up media, so this backup cannot be treated as complete.\nTo fix: Unplug the USB cable, keep your iPhone unlocked on the Home Screen (temporarily set Auto-Lock to Never), plug it back into a direct PC USB port, and run Scan iPhone again. Re-scanning without unplugging can keep reading a cached WPD/MTP session. If Windows File Explorer (Apple iPhone -> Internal Storage -> DCIM) still shows missing folders after replugging, restart your iPhone and reconnect.`
-        )
+        const confirmHint =
+          result.files.length > 0 ?
+            '\nIf you intentionally deleted older media from your iPhone and verified that all current files are shown, click "Confirm Full Scan" to save this count as your new baseline.'
+          : ''
+        partialScanWarning.value = {
+          deviceId: targetDeviceId,
+          deviceName: targetDeviceName,
+          message: `Incomplete scan detected: only ${result.files.length.toLocaleString()} files${folderDetail} were discovered on "${targetDeviceName}"${baselineDetail}. Because iOS MTP / Windows WPD returned a partial folder list, missing folders may contain newly added or unbacked-up media, so this backup cannot be treated as complete.\nTo fix: Unplug the USB cable, keep your iPhone unlocked on the Home Screen (temporarily set Auto-Lock to Never), plug it back into a direct PC USB port, and run Scan iPhone again. Re-scanning without unplugging can keep reading a cached WPD/MTP session. If Windows File Explorer (Apple iPhone -> Internal Storage -> DCIM) still shows missing folders after replugging, restart your iPhone and reconnect.${confirmHint}`,
+          filesCount: result.files.length,
+          foldersScanned: result.folders_scanned ?? 0,
+          dcimSubfolders: result.dcim_subfolders ?? 0,
+          recoveredFilesCount: result.recovered_files?.length ?? 0
+        }
       }
 
       if (!isPartialScan && result.files.length > 0) {
@@ -608,33 +657,29 @@ export function useBackupSync(options: UseBackupSyncOptions) {
           targetDeviceId,
           result.files.length
         )
-        if (result.folders_scanned && result.folders_scanned > 0) {
-          saveDeviceCountEntry(
-            STORAGE_KEY_LAST_SCAN_FOLDERS,
-            targetDeviceId,
-            result.folders_scanned
-          )
-        }
+        saveDeviceCountEntry(
+          STORAGE_KEY_LAST_SCAN_FOLDERS,
+          targetDeviceId,
+          result.folders_scanned ?? 0
+        )
       }
 
       syncWarning.value = warnings.length > 0 ? warnings.join('\n') : null
 
-      const folderSuffix =
-        result.folders_scanned && result.folders_scanned > 0 ?
-          ` across ${result.folders_scanned.toLocaleString()} folders`
-        : ''
-      const scanSummaryText =
-        isPartialScan ? null : (
-          `Scan complete: ${result.files.length.toLocaleString()} files discovered${folderSuffix} (${result.summary.new_count.toLocaleString()} new, ${result.summary.mismatch_count.toLocaleString()} size mismatch).`
-        )
-
-      if (result.recovered_files && result.recovered_files.length > 0) {
-        const count = result.recovered_files.length
-        const prefix = `Warning: ${count} interrupted transfer(s) were cleaned up and will be re-synced.`
+      const recoveredCount = result.recovered_files?.length ?? 0
+      if (isPartialScan) {
         syncNotice.value =
-          scanSummaryText ? `${prefix} ${scanSummaryText}` : prefix
+          recoveredCount > 0 ?
+            `Warning: ${recoveredCount} interrupted transfer(s) were cleaned up and will be re-synced.`
+          : null
       } else {
-        syncNotice.value = scanSummaryText
+        syncNotice.value = formatScanCompleteNotice(
+          result.files.length,
+          result.folders_scanned ?? 0,
+          result.summary.new_count,
+          result.summary.mismatch_count,
+          recoveredCount
+        )
       }
     } catch (err: unknown) {
       const msg = getErrorMessage(err, 'Scan failed')
@@ -648,6 +693,46 @@ export function useBackupSync(options: UseBackupSyncOptions) {
       isCancellingScan.value = false
       scanProgress.value = null
       await refreshScanCheckpoint()
+    }
+  }
+
+  async function confirmFullScan() {
+    const warning = partialScanWarning.value
+    if (!warning || isBusy.value || isConfirmingBaseline.value) return
+    if (warning.filesCount <= 0) return
+
+    isConfirmingBaseline.value = true
+    syncError.value = null
+    try {
+      await invoke('confirm_scan_baseline', {
+        deviceId: warning.deviceId,
+        filesCount: warning.filesCount,
+        foldersScanned: warning.foldersScanned,
+        dcimSubfolders: warning.dcimSubfolders
+      })
+      saveDeviceCountEntry(
+        STORAGE_KEY_LAST_SCAN_COUNTS,
+        warning.deviceId,
+        warning.filesCount
+      )
+      saveDeviceCountEntry(
+        STORAGE_KEY_LAST_SCAN_FOLDERS,
+        warning.deviceId,
+        warning.foldersScanned
+      )
+      syncNotice.value = formatScanCompleteNotice(
+        warning.filesCount,
+        warning.foldersScanned,
+        summary.value.new_count,
+        summary.value.mismatch_count,
+        warning.recoveredFilesCount,
+        'Baseline updated.'
+      )
+      partialScanWarning.value = null
+    } catch (err: unknown) {
+      syncError.value = getErrorMessage(err, 'Failed to save scan baseline')
+    } finally {
+      isConfirmingBaseline.value = false
     }
   }
 
@@ -705,6 +790,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     resetCurrentFileBarTracking()
     syncError.value = null
     syncWarning.value = null
+    partialScanWarning.value = null
     syncNotice.value = initialNotice
 
     try {
@@ -942,6 +1028,8 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     currentFileBarKey,
     syncError,
     syncWarning,
+    partialScanWarning,
+    isConfirmingBaseline,
     syncNotice,
     isBusy,
     findScannedFile,
@@ -952,6 +1040,7 @@ export function useBackupSync(options: UseBackupSyncOptions) {
     resetForDeviceChange,
     refreshScanCheckpoint,
     discardScanCheckpoint,
+    confirmFullScan,
     browseBackupDir,
     scanDevice,
     resumeScan,

@@ -66,6 +66,7 @@ export interface ScanResult {
   backup_dir_exists?: boolean;
   backup_read_errors?: number;
   folders_scanned?: number;
+  dcim_subfolders?: number;
   scan_warnings?: string[];
   is_partial_scan?: boolean;
   previous_scan_files?: number | null;
@@ -91,6 +92,16 @@ export interface CheckpointBannerState {
   actionLabel: string;
   canResume: boolean;
   variant: 'info' | 'warning';
+}
+
+export interface PartialScanWarningState {
+  deviceId: string;
+  deviceName: string;
+  message: string;
+  filesCount: number;
+  foldersScanned: number;
+  dcimSubfolders: number;
+  recoveredFilesCount: number;
 }
 
 export interface SyncProgressPayload {

@@ -241,6 +241,36 @@ fn discard_scan_checkpoint(app: AppHandle, state: State<'_, AppState>) -> Result
     clear_scan_checkpoint(&storage_dir)
 }
 
+/// Persists user-confirmed scan counts as the device baseline so subsequent scans
+/// compare against this library size instead of the cumulative backup total.
+#[tauri::command]
+fn confirm_scan_baseline(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    device_id: String,
+    files_count: usize,
+    folders_scanned: usize,
+    dcim_subfolders: usize,
+) -> Result<(), String> {
+    if device_id.trim().is_empty() {
+        return Err("No device selected".to_string());
+    }
+    if files_count == 0 {
+        return Err("Cannot save a scan baseline with 0 files".to_string());
+    }
+    if state.is_scanning.load(Ordering::Acquire) {
+        return Err("Cannot save scan baseline while a scan is in progress".to_string());
+    }
+    let storage_dir = get_storage_dir(&app);
+    save_scan_baseline(
+        &storage_dir,
+        &device_id,
+        files_count,
+        folders_scanned,
+        dcim_subfolders,
+    )
+}
+
 /// Scans the selected device recursively (or resumes a saved checkpoint) and computes diff
 /// classification against the backup folder.
 #[tauri::command]
@@ -483,6 +513,7 @@ async fn scan_device(
         scan_result.backup_dir_exists = backup_index.dir_exists;
         scan_result.backup_read_errors = backup_index.read_errors;
         scan_result.folders_scanned = scan_outcome.folders_scanned;
+        scan_result.dcim_subfolders = scan_outcome.dcim_subfolders;
         scan_result.scan_warnings = scan_outcome.warnings;
         scan_result.is_partial_scan = assessment.is_partial;
         scan_result.previous_scan_files = assessment.previous_scan_files;
@@ -717,6 +748,7 @@ pub fn run() {
             get_devices,
             get_scan_checkpoint,
             discard_scan_checkpoint,
+            confirm_scan_baseline,
             scan_device,
             cancel_scan,
             start_sync,

@@ -103,6 +103,9 @@ pub struct ScanResult {
     /// Number of non-root media folders traversed on the device.
     #[serde(default)]
     pub folders_scanned: usize,
+    /// Number of direct child folders discovered inside `DCIM`.
+    #[serde(default)]
+    pub dcim_subfolders: usize,
     /// Non-fatal warnings encountered during device scanning or backup indexing.
     #[serde(default)]
     pub scan_warnings: Vec<String>,

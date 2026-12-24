@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import type { CheckpointBannerState, DeviceInfo } from '../types'
+import type {
+  CheckpointBannerState,
+  DeviceInfo,
+  PartialScanWarningState
+} from '../types'
 
 defineProps<{
   selectedDevice: DeviceInfo | null
   checkpointBanner: CheckpointBannerState | null
+  partialScanWarning: PartialScanWarningState | null
+  isBusy?: boolean
+  isConfirmingBaseline?: boolean
   syncError: string | null
   syncWarning: string | null
   syncNotice: string | null
@@ -12,6 +19,7 @@ defineProps<{
 const emit = defineEmits<{
   (e: 'resume-scan'): void
   (e: 'discard-checkpoint'): void
+  (e: 'confirm-full-scan'): void
 }>()
 </script>
 
@@ -58,14 +66,14 @@ const emit = defineEmits<{
       <polyline points="23 4 23 10 17 10"></polyline>
       <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"></path>
     </svg>
-    <div class="checkpoint-body">
+    <div class="banner-body">
       <div class="checkpoint-text">
         <span>{{ checkpointBanner.message }}</span>
         <span v-if="checkpointBanner.hint" class="checkpoint-hint">
           {{ checkpointBanner.hint }}
         </span>
       </div>
-      <div class="checkpoint-actions">
+      <div class="banner-actions">
         <button
           type="button"
           class="btn btn-sm"
@@ -102,6 +110,41 @@ const emit = defineEmits<{
       <line x1="12" y1="16" x2="12.01" y2="16"></line>
     </svg>
     <span>{{ syncError }}</span>
+  </div>
+
+  <div
+    v-if="partialScanWarning"
+    role="status"
+    class="alert alert-warning">
+    <svg
+      aria-hidden="true"
+      viewBox="0 0 24 24"
+      width="18"
+      height="18"
+      stroke="currentColor"
+      stroke-width="2"
+      fill="none">
+      <path
+        d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
+      <line x1="12" y1="9" x2="12" y2="13"></line>
+      <line x1="12" y1="17" x2="12.01" y2="17"></line>
+    </svg>
+    <div class="banner-body">
+      <span class="alert-multiline banner-text-wrap">{{
+        partialScanWarning.message
+      }}</span>
+      <div
+        v-if="partialScanWarning.filesCount > 0"
+        class="banner-actions">
+        <button
+          type="button"
+          class="btn btn-warning btn-sm"
+          :disabled="isBusy || isConfirmingBaseline"
+          @click="emit('confirm-full-scan')">
+          {{ isConfirmingBaseline ? 'Saving...' : 'Confirm Full Scan' }}
+        </button>
+      </div>
+    </div>
   </div>
 
   <div v-if="syncWarning" role="status" class="alert alert-warning">
@@ -171,15 +214,15 @@ const emit = defineEmits<{
   color: #fcd34d;
 }
 
+.alert svg {
+  flex-shrink: 0;
+}
+
 .alert-multiline {
   white-space: pre-line;
 }
 
-.alert-checkpoint svg {
-  flex-shrink: 0;
-}
-
-.checkpoint-body {
+.banner-body {
   flex: 1;
   min-width: 0;
   display: flex;
@@ -187,6 +230,11 @@ const emit = defineEmits<{
   justify-content: space-between;
   gap: 12px;
   flex-wrap: wrap;
+}
+
+.banner-text-wrap {
+  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .checkpoint-text {
@@ -200,7 +248,7 @@ const emit = defineEmits<{
   opacity: 0.85;
 }
 
-.checkpoint-actions {
+.banner-actions {
   display: flex;
   align-items: center;
   gap: 8px;

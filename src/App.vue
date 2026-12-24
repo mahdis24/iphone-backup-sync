@@ -71,6 +71,8 @@ const {
   currentFileBarKey,
   syncError,
   syncWarning,
+  partialScanWarning,
+  isConfirmingBaseline,
   syncNotice,
   isBusy,
   findScannedFile,
@@ -81,6 +83,7 @@ const {
   resetForDeviceChange,
   refreshScanCheckpoint,
   discardScanCheckpoint,
+  confirmFullScan,
   browseBackupDir,
   scanDevice,
   resumeScan,
@@ -362,11 +365,15 @@ onUnmounted(() => {
       <StatusBanners
         :selected-device="selectedDevice"
         :checkpoint-banner="checkpointBanner"
+        :partial-scan-warning="partialScanWarning"
+        :is-busy="isBusy"
+        :is-confirming-baseline="isConfirmingBaseline"
         :sync-error="syncError"
         :sync-warning="syncWarning"
         :sync-notice="syncNotice"
         @resume-scan="resumeScan"
-        @discard-checkpoint="discardScanCheckpoint" />
+        @discard-checkpoint="discardScanCheckpoint"
+        @confirm-full-scan="confirmFullScan" />
 
       <SyncProgressCard
         v-if="
