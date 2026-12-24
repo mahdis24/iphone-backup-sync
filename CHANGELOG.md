@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.2] - 2026-12-24
+
+### Added
+
+- **Confirm Full Scan & Baseline Override (`sync/checkpoint.rs`, `sync/mod.rs`, `sync/scanner.rs`, `lib.rs`, `StatusBanners.vue`, `useBackupSync.ts`, `types.ts`)**:
+  - Added the `confirm_scan_baseline` Tauri command and a **Confirm Full Scan** button inside the partial-scan warning banner (`PartialScanWarningState`) so users who intentionally deleted older backed-up media from their iPhone can save the reduced library size to `scan_baselines.json` and `localStorage`.
+  - Added `dcim_subfolders` to `ScanResult` so user-confirmed baselines retain `DCIM` subfolder truncation protection.
+
+### Fixed
+
+- **False-Positive Partial Scan Warnings After Phone Cleanup (`sync/checkpoint.rs`, `useBackupSync.ts`)**:
+  - Updated `assess_partial_scan` so `dropped_below_backup_files` only triggers when a device has no saved baseline yet (`!has_baseline`), allowing confirmed baselines to override cumulative backup file totals while still catching future MTP truncations against the device's own baseline.
+  - Updated `useBackupSync.ts` to prefer persisted backend baselines over stale `localStorage` counts and isolate partial-scan warnings from generic `syncWarning` alerts.
+
 ## [0.6.1] - 2026-12-14
 
 ### Added
