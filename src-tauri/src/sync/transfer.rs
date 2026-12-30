@@ -4,7 +4,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use crate::wpd::is_recoverable_wpd_error;
-use crate::wpd::{list_folder_object_ids, sleep_interruptible, stream_file_to_disk};
+use crate::wpd::{
+    ObjectIdentityCheck, list_folder_object_ids, sleep_interruptible, stream_file_to_disk,
+    verify_object_matches_filename,
+};
 
 use super::{
     CopyingLockInfo, ScannedFile, SyncController, SyncProgressPayload, add_skip_entry,
@@ -58,6 +61,37 @@ pub fn is_destination_unavailable_error(err: &str) -> bool {
 /// Returns `true` when an error indicates a stream stopped before delivering `expected_size` bytes.
 pub fn is_incomplete_transfer_error(err: &str) -> bool {
     err.to_ascii_lowercase().contains("incomplete transfer")
+}
+
+/// Returns `true` when an error indicates a stream exceeded `expected_size` bytes.
+pub fn is_oversized_transfer_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("oversized transfer")
+}
+
+/// Adds the file's display name to low-level WPD stream errors that only contain an object ID.
+pub fn with_filename_context(err: String, filename: &str) -> String {
+    let trimmed = filename.trim();
+    if trimmed.is_empty() || err.contains(trimmed) {
+        return err;
+    }
+    if let Some(rest) = err.strip_prefix("Failed to get file stream for ")
+        && let Some((obj_id, detail)) = rest.split_once(": ")
+    {
+        return format!(
+            "Failed to get file stream for {} ({}): {}",
+            trimmed, obj_id, detail
+        );
+    }
+    if let Some(rest) = err.strip_prefix("Incomplete transfer:") {
+        return format!("Incomplete transfer ({}):{}", trimmed, rest);
+    }
+    if let Some(rest) = err.strip_prefix("Oversized transfer:") {
+        return format!("Oversized transfer ({}):{}", trimmed, rest);
+    }
+    if let Some(rest) = err.strip_prefix("Stream read error:") {
+        return format!("Stream read error ({}):{}", trimmed, rest);
+    }
+    err
 }
 
 fn is_explicit_disconnect_wpd_error(err: &str) -> bool {
@@ -144,9 +178,24 @@ pub fn append_troubleshooting_hint(err: String, consecutive_session_errors: usiz
         return err;
     }
     let lower = err.to_ascii_lowercase();
-    if is_incomplete_transfer_error(&lower) {
+    if is_oversized_transfer_error(&lower) {
         format!(
-            "{} (hint: on iPhone go to Settings > Photos > Transfer to Mac or PC and select 'Keep Originals' to avoid HEIC-to-JPG size mismatches)",
+            "{} (hint: device streamed more bytes than its reported WPD size - common for transcoded media, edited IMG_E* photos, or stale scans; set Settings > Photos > Transfer to Mac or PC to 'Keep Originals' and try re-scanning)",
+            err
+        )
+    } else if is_incomplete_transfer_error(&lower) {
+        format!(
+            "{} (hint: on iPhone go to Settings > Photos > Transfer to Mac or PC and select 'Keep Originals' to avoid HEIC-to-JPG size mismatches; edited IMG_E* photos can also mismatch over MTP)",
+            err
+        )
+    } else if lower.contains("0x80042007") {
+        format!(
+            "{} (hint: PTP/MTP IncompleteTransfer - ensure 'Keep Originals' and iCloud 'Download and Keep Originals' are set, keep the iPhone unlocked on a direct USB port; edited IMG_E* photos may need to be exported via iCloud/AirDrop/Files if retries keep failing)",
+            err
+        )
+    } else if lower.contains("0x8007001e") {
+        format!(
+            "{} (hint: device refused to read this file over MTP - ensure 'Download and Keep Originals' and 'Keep Originals' are set; edited IMG_E* photos and .AAE files often fail over USB and can be exported via iCloud/AirDrop/Files)",
             err
         )
     } else if consecutive_session_errors >= MAX_EAGER_SESSION_REOPENS
@@ -304,23 +353,66 @@ where
 
         let (parent_folder, name_lower) =
             parent_folder_and_name(&file_item.relative_path, &file_item.filename);
-        let mut active_obj_id =
-            lookup_cached_folder_id(&folder_id_cache, &parent_folder, &name_lower)
-                .unwrap_or_else(|| file_item.object_id.clone());
+        let cached_obj_id = lookup_cached_folder_id(&folder_id_cache, &parent_folder, &name_lower);
+        let id_from_cache = cached_obj_id.is_some();
+        let mut active_obj_id = cached_obj_id.unwrap_or_else(|| file_item.object_id.clone());
 
-        let mut stream_res = match device.as_ref() {
-            Some(dev) => stream_with_progress(
-                dev,
-                &active_obj_id,
-                &dest_path,
-                file_item,
-                index,
-                total_files,
-                &controller.abort_or_skip_flag,
-                &mut last_copy_emit,
-                &mut on_progress,
-            ),
-            None => Err("Device session is unavailable".to_string()),
+        // When using a scanned/checkpointed object ID directly (not refreshed in this session),
+        // verify it still points to the expected filename so stale/reassigned WPD IDs never stream the wrong file.
+        let mut preflight_err: Option<String> = None;
+        if !id_from_cache
+            && !controller.abort_or_skip_flag.load(Ordering::Relaxed)
+            && !controller.cancel_sync_flag.load(Ordering::Relaxed)
+            && let Some(ref dev) = device
+        {
+            match verify_object_matches_filename(dev, &active_obj_id, &file_item.filename) {
+                Ok(ObjectIdentityCheck::Matches | ObjectIdentityCheck::Unknown) => {}
+                Ok(ObjectIdentityCheck::Mismatch { actual_name }) => {
+                    match resolve_fresh_object_id(
+                        dev,
+                        file_item,
+                        &parent_folder,
+                        &name_lower,
+                        &mut folder_id_cache,
+                        &controller.abort_or_skip_flag,
+                    ) {
+                        Ok(Some(fresh_id)) if fresh_id != active_obj_id => {
+                            active_obj_id = fresh_id;
+                        }
+                        Ok(_) => {
+                            preflight_err = Some(format!(
+                                "Object ID {} no longer matches '{}' (points to '{}'). Re-scan your iPhone to refresh file IDs.",
+                                active_obj_id, file_item.filename, actual_name
+                            ));
+                        }
+                        Err(err) => {
+                            preflight_err = Some(err);
+                        }
+                    }
+                }
+                Err(err) => {
+                    preflight_err = Some(err);
+                }
+            }
+        }
+
+        let mut stream_res = if let Some(err) = preflight_err {
+            Err(err)
+        } else {
+            match device.as_ref() {
+                Some(dev) => stream_with_progress(
+                    dev,
+                    &active_obj_id,
+                    &dest_path,
+                    file_item,
+                    index,
+                    total_files,
+                    &controller.abort_or_skip_flag,
+                    &mut last_copy_emit,
+                    &mut on_progress,
+                ),
+                None => Err("Device session is unavailable".to_string()),
+            }
         };
 
         // Handle frozen or disconnected destination drives with brief retries before pausing cleanly.
@@ -468,6 +560,7 @@ where
                 && !controller.cancel_sync_flag.load(Ordering::Relaxed)
             {
                 let mut resolved_new_id = false;
+                let mut verified_current_id = false;
                 if (reopened || consecutive_session_errors <= MAX_EAGER_SESSION_REOPENS)
                     && let Ok(Some(fresh_id)) = resolve_fresh_object_id(
                         dev,
@@ -477,13 +570,33 @@ where
                         &mut folder_id_cache,
                         &controller.abort_or_skip_flag,
                     )
-                    && fresh_id != active_obj_id
                 {
-                    active_obj_id = fresh_id;
-                    resolved_new_id = true;
+                    if fresh_id != active_obj_id {
+                        active_obj_id = fresh_id;
+                        resolved_new_id = true;
+                    } else {
+                        verified_current_id = true;
+                    }
                 }
 
-                if reopened || resolved_new_id {
+                let safe_to_retry_reopened = if reopened && !resolved_new_id && !verified_current_id
+                {
+                    match verify_object_matches_filename(dev, &active_obj_id, &file_item.filename) {
+                        Ok(ObjectIdentityCheck::Matches | ObjectIdentityCheck::Unknown) => true,
+                        Ok(ObjectIdentityCheck::Mismatch { actual_name }) => {
+                            stream_res = Err(format!(
+                                "Object ID {} no longer matches '{}' (points to '{}'). Re-scan your iPhone to refresh file IDs.",
+                                active_obj_id, file_item.filename, actual_name
+                            ));
+                            false
+                        }
+                        Err(_) => false,
+                    }
+                } else {
+                    true
+                };
+
+                if safe_to_retry_reopened && (reopened || resolved_new_id) {
                     stream_res = stream_with_progress(
                         dev,
                         &active_obj_id,
@@ -582,7 +695,10 @@ where
                     });
                 } else {
                     let is_disk_full = is_fatal_disk_error(&err);
-                    let final_err = append_troubleshooting_hint(err, consecutive_session_errors);
+                    let final_err = append_troubleshooting_hint(
+                        with_filename_context(err, &file_item.filename),
+                        consecutive_session_errors,
+                    );
 
                     on_progress(SyncProgressPayload {
                         current_file_index: index + 1,
@@ -648,10 +764,17 @@ mod tests {
         assert!(is_recoverable_wpd_error("Device fault 0x8007001F"));
         assert!(is_recoverable_wpd_error("Not ready 0x80070015"));
         assert!(is_recoverable_wpd_error("Stream read error: E_FAIL"));
+        assert!(is_recoverable_wpd_error("0x80042007"));
+        assert!(is_recoverable_wpd_error(
+            "Failed to get file stream for o4BB5: 0x80042007"
+        ));
         assert!(is_recoverable_wpd_error(
             "Incomplete transfer: received 10 of 20 bytes"
         ));
 
+        assert!(!is_recoverable_wpd_error(
+            "Oversized transfer: stream exceeded expected size of 20 bytes (stopped after 30 bytes)"
+        ));
         assert!(!is_recoverable_wpd_error("Disk write error: Access denied"));
         assert!(!is_recoverable_wpd_error("Aborted by user"));
     }
@@ -701,6 +824,67 @@ mod tests {
         let disk_err =
             append_troubleshooting_hint("Disk write error: Access denied".to_string(), 5);
         assert_eq!(disk_err, "Disk write error: Access denied");
+
+        let ptp_incomplete = append_troubleshooting_hint(
+            "Failed to get file stream for IMG_E3016.JPG (o4BB5): 0x80042007 [PTP/MTP IncompleteTransfer]"
+                .to_string(),
+            0,
+        );
+        assert!(ptp_incomplete.contains("Keep Originals"));
+        assert!(ptp_incomplete.contains("IMG_E*"));
+
+        let read_fault = append_troubleshooting_hint(
+            "Failed to get file stream for IMG_E2487.JPG (o653F): 0x8007001E".to_string(),
+            0,
+        );
+        assert!(read_fault.contains("IMG_E*"));
+        assert!(read_fault.contains("hint:"));
+
+        let oversized = append_troubleshooting_hint(
+            "Oversized transfer: stream exceeded expected size of 100 bytes (stopped after 200 bytes)"
+                .to_string(),
+            0,
+        );
+        assert!(oversized.contains("Keep Originals"));
+        assert!(oversized.contains("re-scanning"));
+        assert!(!is_incomplete_transfer_error(&oversized));
+        assert!(is_oversized_transfer_error(&oversized));
+    }
+
+    #[test]
+    fn test_with_filename_context() {
+        assert_eq!(
+            with_filename_context(
+                "Failed to get file stream for o4BB5: 0x80042007".to_string(),
+                "IMG_E3016.JPG"
+            ),
+            "Failed to get file stream for IMG_E3016.JPG (o4BB5): 0x80042007"
+        );
+        assert_eq!(
+            with_filename_context(
+                "Incomplete transfer: received 10 of 20 bytes".to_string(),
+                "IMG_E2967.JPG"
+            ),
+            "Incomplete transfer (IMG_E2967.JPG): received 10 of 20 bytes"
+        );
+        assert_eq!(
+            with_filename_context(
+                "Oversized transfer: received 30 of 20 bytes".to_string(),
+                "IMG_2915.MOV"
+            ),
+            "Oversized transfer (IMG_2915.MOV): received 30 of 20 bytes"
+        );
+        assert_eq!(
+            with_filename_context(
+                "Failed to get file stream for IMG_E3016.JPG (o4BB5): 0x80042007".to_string(),
+                "IMG_E3016.JPG"
+            ),
+            "Failed to get file stream for IMG_E3016.JPG (o4BB5): 0x80042007"
+        );
+        assert_eq!(
+            with_filename_context("Disk write error: Access denied".to_string(), "a.jpg"),
+            "Disk write error: Access denied"
+        );
     }
 
     #[test]

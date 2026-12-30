@@ -17,7 +17,7 @@ pub use scan::{
     PendingFolder, ScanCheckpointUpdate, ScanFilesOutcome, ScanResumeSeed, find_object_id_by_path,
     list_folder_object_ids, scan_files, scan_files_resumable,
 };
-pub use transfer::stream_file_to_disk;
+pub use transfer::{ObjectIdentityCheck, stream_file_to_disk, verify_object_matches_filename};
 
 /// High-level classification of a Windows Portable Device for sorting and selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -235,6 +235,7 @@ pub fn is_recoverable_wpd_error(err: &str) -> bool {
         || lower.contains("0x80070037")
         || lower.contains("0x80070016")
         || lower.contains("0x800703e3")
+        || lower.contains("0x80042007")
         || lower.contains("0x802a0001")
         || lower.contains("failed to get device content")
         || lower.contains("failed to get iportabledeviceresources")
