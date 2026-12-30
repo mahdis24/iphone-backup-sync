@@ -592,11 +592,12 @@
             </h3>
             <p class="feature-desc">
               Streams media in 64 KB - 256 KB chunks into temporary
-              <code>.part</code> files, saves scan checkpoints per folder, keeps
-              external drives awake, flags partial MTP folder drops as
-              incomplete (with baseline confirmation after phone cleanups), and
-              pauses cleanly on disconnect so you can resume without starting
-              over.
+              <code>.part</code> files, verifies object IDs before streaming,
+              stops oversized or runaway streams early, saves scan checkpoints
+              per folder, keeps external drives awake, flags partial MTP folder
+              drops as incomplete (with baseline confirmation after phone
+              cleanups), and retries or pauses cleanly on MTP faults (including
+              <code>0x80042007</code>) and disconnects.
             </p>
           </article>
 
@@ -1085,7 +1086,10 @@
               <strong>Keep Originals</strong> to avoid iOS transcoding stalls.
               If using iCloud Photos, enable
               <strong>Download and Keep Originals</strong> so full files are on
-              the device.
+              the device. Edited <code>IMG_E*</code> photos and
+              <code>.AAE</code> sidecars can still fail or mismatch size over
+              USB MTP; export stubborn ones via iCloud, AirDrop, or Files and
+              skip them in the app.
             </div>
           </div>
 

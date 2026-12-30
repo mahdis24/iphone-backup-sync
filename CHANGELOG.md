@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **`0x80042007` Recovery & Error Context (`wpd/mod.rs`, `wpd/transfer.rs`, `sync/transfer.rs`)**:
+  - Added `0x80042007` (`PTP/MTP IncompleteTransfer`) to `is_recoverable_wpd_error` so the sync loop refreshes stale object IDs and reopens/retries the WPD session instead of failing immediately.
+  - Annotated `0x80042007` errors in `open_object_stream` with `[PTP/MTP IncompleteTransfer]` while preserving additional resource diagnostics joined with `; `.
+  - Added `with_filename_context` so low-level stream errors display the filename alongside the WPD object ID (e.g. `Failed to get file stream for IMG_E3016.JPG (o4BB5): 0x80042007`), and expanded `append_troubleshooting_hint` with guidance for `0x80042007`, `0x8007001E`, `Oversized transfer`, and edited `IMG_E*` / `.AAE` files.
+- **Pre-Flight Object Identity Check & Oversized Stream Guard (`wpd/transfer.rs`, `sync/transfer.rs`)**:
+  - Added `verify_object_matches_filename` (`ObjectIdentityCheck`) to verify non-cached scanned/checkpointed object IDs against `WPD_OBJECT_ORIGINAL_FILE_NAME` / `WPD_OBJECT_NAME` before streaming, refreshing the folder ID map on mismatch and preventing unverified stale IDs from being re-streamed after a session reopen.
+  - Added `check_oversized_during_read` and `validate_transfer_size` to abort immediately and remove `.part` fragments when `bytes_copied` exceeds `expected_size` (reporting `Oversized transfer` instead of `"stream terminated prematurely"`, without triggering a redundant re-download).
+  - Updated `stream_file_to_disk` to break cleanly out of the `IStream::Read` loop when COM returns `S_FALSE` after writing the final valid bytes.
+
 ## [0.6.2] - 2026-12-24
 
 ### Added
